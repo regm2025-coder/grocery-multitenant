@@ -1,0 +1,81 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function activeUser() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && profile().active == true
+        && profile().shopId is string
+        && profile().role in ['owner', 'manager', 'cashier'];
+    }
+
+    function sameShop(shopId) {
+      return activeUser() && profile().shopId == shopId;
+    }
+
+    function managerOf(shopId) {
+      return sameShop(shopId) && profile().role in ['owner', 'manager'];
+    }
+
+    match /users/{uid} {
+      // User profiles and roles are provisioned by a trusted administrator only.
+      allow get: if signedIn() && request.auth.uid == uid
+        || activeUser() && profile().role in ['owner', 'manager']
+          && resource.data.shopId == profile().shopId;
+      allow list: if activeUser() && profile().role in ['owner', 'manager']
+        && resource.data.shopId == profile().shopId;
+      allow create, update, delete: if false;
+    }
+
+    match /shops/{shopId} {
+      allow get: if managerOf(shopId);
+      allow list: if false;
+      allow create, update, delete: if false;
+
+      match /products/{productId} {
+        // Product documents must contain sale-facing fields only. Cost and margin
+        // belong in the manager-only financials subcollection below.
+        allow read: if sameShop(shopId);
+        allow create, update, delete: if managerOf(shopId);
+
+        match /financials/{recordId} {
+          allow read, write: if managerOf(shopId);
+        }
+      }
+
+      match /sales/{saleId} {
+        allow get, list: if managerOf(shopId)
+          || sameShop(shopId) && resource.data.cashierUid == request.auth.uid;
+        allow create: if sameShop(shopId)
+          && profile().role == 'cashier'
+          && request.resource.data.shopId == shopId
+          && request.resource.data.cashierUid == request.auth.uid
+          && request.resource.data.keys().hasOnly([
+            'shopId', 'cashierUid', 'items', 'subtotal', 'discount',
+            'total', 'paymentMethod', 'createdAt'
+          ])
+          && request.resource.data.total is number
+          && request.resource.data.total >= 0
+          && request.resource.data.items is list;
+        // Corrections/refunds require a separately designed audited workflow.
+        allow update, delete: if false;
+      }
+
+      match /{document=**} {
+        allow read, write: if false;
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
