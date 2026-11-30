@@ -1,0 +1,163 @@
+// UI smoke test: real index.html in real Chromium, Firebase replaced by an in-memory fake.
+// Verifies UI behaviour & what each role's UI reads. It does NOT verify Firestore security rules.
+const { chromium } = require('playwright'); const fs = require('fs'); const path = require('path'); const http = require('http');
+const root = path.join(__dirname, '..', '..'); const shim = fs.readFileSync(path.join(__dirname, 'fake-firebase.js'), 'utf8');
+const T = { sec: 0 }; let fails = 0;
+const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fails++; };
+const E = (u, s) => `${u}@${s}.pos.invalid`;
+const seed = () => {
+  const ts = { ms: 1 }; const m = (s, uid, un, role, over = {}) => [`shops/${s}/members/${uid}`, { username: un, displayName: un.toUpperCase(), role, active: true, authEmail: E(un, s), mustChangePassword: false, ...over }];
+  const docs = Object.fromEntries([
+    ['admins/root', { x: 1 }], ['shops/shopa', { name: 'بقالة أ', active: true }], ['shops/shopb', { name: 'بقالة ب', active: true }],
+    m('shopa', 'mgrA', 'mgra', 'manager'), m('shopa', 'casA1', 'cas1', 'cashier'),
+    m('shopa', 'casNew', 'newb', 'cashier', { mustChangePassword: true }),
+    ['shops/shopa/products/p1', { name: 'رز', code: '111', price: 10, qty: 5, active: true }],
+    ['shops/shopa/products/p2', { name: 'سكر', code: '222', price: 4, qty: 1, active: true }],
+    ...[0, 1, 2, 3, 4, 5, 6, 7].map(i => ['shops/shopa/products/m' + i, { name: 'م' + i, price: 2, qty: 9, active: true }]),
+    ['shops/shopa/productCosts/p1', { history: [{ from: { ms: 0 }, cost: 7 }] }],
+    ['shops/shopb/products/pb', { name: 'شاي-ب', code: '9', price: 8, qty: 9, active: true }],
+  ]);
+  const users = { [E('owner', 'admin')]: { uid: 'root', pass: 'rootpass1' }, [E('mgra', 'shopa')]: { uid: 'mgrA', pass: 'mgrpass12' },
+    [E('cas1', 'shopa')]: { uid: 'casA1', pass: 'caspass12' }, [E('newb', 'shopa')]: { uid: 'casNew', pass: 'temp12345' } };
+  return { docs, users };
+};
+(async () => {
+  const srv = http.createServer((q, r) => { const f = path.join(root, q.url === '/' ? 'index.html' : q.url.split('?')[0]); fs.readFile(f, (e, d) => { if (e) { r.statusCode = 404; r.end(); } else { r.setHeader('content-type', f.endsWith('.html') ? 'text/html' : f.endsWith('.js') ? 'text/javascript' : 'application/octet-stream'); r.end(d); } }); }).listen(0);
+  const base = 'http://127.0.0.1:' + srv.address().port; const br = await chromium.launch();
+  async function open() {
+    const ctx = await br.newContext(); const page = await ctx.newPage();
+    const S = seed(); await page.addInitScript(s => { window.__SEED = s; localStorage.setItem('fb_cfg', JSON.stringify({ apiKey: 'x', projectId: 'demo' })); }, S);
+    await page.route(/gstatic\.com/, r => r.fulfill({ contentType: 'text/javascript', body: /app-compat/.test(r.request().url()) ? shim : '' }));
+    await page.route(/fonts\.googleapis\.com/, r => r.fulfill({ body: '' }));
+    const errs = []; page.on('pageerror', e => errs.push(e.message)); page.errs = errs;
+    await page.goto(base + '/'); return page;
+  }
+  const login = async (p, s, u, pw) => { await p.fill('#lshop', s); await p.fill('#luser', u); await p.fill('#pw', pw); await p.click('#lg'); await p.waitForTimeout(250); };
+  const store = p => p.evaluate(() => ({ docs: window.__store.docs, reads: window.__store.reads, users: Object.keys(window.__store.users) }));
+
+  // 1) wrong password -> generic message
+  let p = await open(); await login(p, 'shopa', 'cas1', 'wrongpass');
+  ok((await p.textContent('#lerr')).includes('بيانات الدخول غير صحيحة'), 'wrong password shows the generic message');
+  // unknown shop / unknown user give the SAME message
+  await login(p, 'nope', 'cas1', 'caspass12'); ok((await p.textContent('#lerr')).includes('بيانات الدخول غير صحيحة'), 'unknown shop gives the same generic message');
+
+  // 2) cashier: UI + reads + sale
+  await login(p, 'shopa', 'cas1', 'caspass12');
+  const tabs = await p.$$eval('#tabsbar button', b => b.map(x => x.textContent));
+  ok(JSON.stringify(tabs) === JSON.stringify(['البيع', 'فواتيري']), 'cashier tabs = [sell, my invoices] only: ' + tabs);
+  const html = await p.content();
+  ok(!/سعر التكلفة|الفائدة|إجمالي التكلفة/.test(await p.evaluate(() => document.body.innerText)), 'cashier page text has no cost/profit wording');
+  ok(await p.$eval('#inv', e => e.classList.contains('hide')) && await p.$eval('#rep', e => e.classList.contains('hide')), 'inventory & reports sections hidden for cashier');
+  await p.click('.prod >> text=رز'); await p.click('#pay'); await p.waitForTimeout(300);
+  let st = await store(p); const sales = Object.entries(st.docs).filter(([k]) => k.startsWith('shops/shopa/sales/'));
+  ok(sales.length === 1, 'one sale document created'); const sale = sales[0] && sales[0][1];
+  ok(sale && sale.uid === 'casA1' && sale.by === 'CAS1' && sale.total === 10 && sale.n === 1 && Array.isArray(sale.items) && sale.items[0].pid === 'p1' && sale.items[0].q === 1, 'sale doc has uid/by/items(list)/n/total');
+  ok(sale && !JSON.stringify(sale).match(/cost|"c":|profit/i), 'sale doc contains no cost/profit');
+  const sid = sales[0][0].split('/').pop();
+  ok(st.docs['shops/shopa/products/p1'].qty === 4 && st.docs['shops/shopa/products/p1'].lastSale === sid && st.docs['shops/shopa/products/p1'].lastLine === 0, 'stock decremented 5->4 with lastSale/lastLine (rule contract)');
+  const mv = st.docs['shops/shopa/stockMoves/' + sid + '_p1']; ok(mv && mv.delta === -1 && mv.reason === 'sale' && mv.ref === sid && mv.by === 'CAS1' && mv.line === 0, 'stock movement written: delta -1, reason sale, user, line');
+  ok(st.reads.filter(r => r.as === E('cas1', 'shopa')).every(r => !/productCosts|saleCosts|dailyFin|stockMoves|audit|returns|saleReturns/.test(r.p) && (!/members/.test(r.p) || r.p.endsWith('/members/casA1'))), 'cashier UI never read cost/financial paths, nor any member doc except its own');
+  ok(st.reads.every(r => !/shopb/.test(r.p)), 'no read touched another shop');
+  // oversell: product p2 has qty 1 -> second unit refused in UI
+  await p.click('.prod >> text=سكر'); await p.click('.prod >> text=سكر'); ok((await p.$eval('#toast', e => e.textContent)).includes('المخزون'), 'UI refuses more than available stock');
+  await p.click('#clr');
+  // server-side rejection (another device sold first) -> clear message, nothing written
+  await p.click('.prod >> text=رز'); await p.evaluate(() => window.__store.failNextCommit = true); const before = (await store(p)).docs['shops/shopa/products/p1'].qty;
+  await p.click('#pay'); await p.waitForTimeout(300);
+  ok((await p.$eval('#toast', e => e.textContent)).includes('تغيّر المخزون') && (await store(p)).docs['shops/shopa/products/p1'].qty === before, 'rejected sale shows the stock-changed message and writes nothing');
+  ok((await p.evaluate(() => JSON.parse(localStorage.getItem('pend_shopa_casA1') || '[]').length)) === 0, 'rejected sale is not left pending; items are back in the cart');
+  await p.click('#clr');
+  // network failure (nothing applied): invoice kept with a fixed id; retry sends the SAME id; stock decremented once
+  await p.click('.prod >> text=رز'); await p.evaluate(() => window.__store.failNextCommit = 'unavailable'); const q0 = (await store(p)).docs['shops/shopa/products/p1'].qty;
+  await p.click('#pay'); await p.waitForTimeout(400);
+  let pend = await p.evaluate(() => JSON.parse(localStorage.getItem('pend_shopa_casA1') || '[]'));
+  ok(pend.length === 1 && (await store(p)).docs['shops/shopa/products/p1'].qty === q0, 'network failure: invoice kept pending, stock untouched');
+  ok(!(await p.$eval('#pend', e => e.classList.contains('hide'))), 'pending banner is visible');
+  await p.click('#pendb'); await p.waitForTimeout(400);
+  st = await store(p); ok(st.docs['shops/shopa/products/p1'].qty === q0 - 1 && Object.keys(st.docs).filter(k => k === 'shops/shopa/sales/' + pend[0].id).length === 1, 'retry committed once with the original invoice id');
+  // lost acknowledgement (server applied the sale but the reply never arrived): must NOT resend, must NOT double-deduct
+  await p.click('.prod >> text=رز'); await p.evaluate(() => window.__store.loseAckNextCommit = true); const q1 = (await store(p)).docs['shops/shopa/products/p1'].qty;
+  const salesBefore = Object.keys((await store(p)).docs).filter(k => k.startsWith('shops/shopa/sales/')).length;
+  await p.click('#pay'); await p.waitForTimeout(500);
+  st = await store(p); ok(st.docs['shops/shopa/products/p1'].qty === q1 - 1 && Object.keys(st.docs).filter(k => k.startsWith('shops/shopa/sales/')).length === salesBefore + 1, 'lost ack: exactly one sale, stock decremented once');
+  ok((await p.evaluate(() => JSON.parse(localStorage.getItem('pend_shopa_casA1') || '[]').length)) === 0, 'lost ack: nothing left pending');
+  // basket larger than 6 lines is split into several independent invoices
+  const beforeSplit = Object.keys((await store(p)).docs).filter(k => k.startsWith('shops/shopa/sales/')).length;
+  for (let i = 0; i < 8; i++) await p.click('.prod >> text=م' + i); await p.click('#pay'); await p.waitForTimeout(600);
+  st = await store(p); const split = Object.entries(st.docs).filter(([k]) => k.startsWith('shops/shopa/sales/')).slice(beforeSplit);
+  ok(split.length === 2 && split.every(([, v]) => v.items.length <= 6) && split.reduce((a, [, v]) => a + v.n, 0) === 8, '8-line basket split into 2 invoices of <= 6 lines');
+  ok([0, 1, 2, 3, 4, 5, 6, 7].every(i => st.docs['shops/shopa/products/m' + i].qty === 8), 'all 8 products decremented exactly once');
+  await p.click('#tabsbar button >> text=فواتيري'); await p.waitForTimeout(300);
+  const mineTotal = Object.entries((await store(p)).docs).filter(([k, v]) => k.startsWith('shops/shopa/sales/') && v.uid === 'casA1').reduce((a, [, v]) => a + v.total, 0);
+  ok(+(await p.textContent('#mtot')).replace(/,/g, '') === mineTotal && mineTotal > 10, 'my invoices total = sum of my sales only (' + mineTotal + ')');
+  ok(p.errs.length === 0, 'no JS errors (cashier): ' + p.errs.join('|'));
+
+  // 3) manager: sees cost & profit; creates a cashier
+  await p.click('#out'); await login(p, 'shopa', 'mgra', 'mgrpass12');
+  const mt = await p.$$eval('#tabsbar button', b => b.map(x => x.textContent)); ok(mt.includes('التقارير') && mt.includes('المخزون') && mt.includes('الحسابات'), 'manager tabs: ' + mt);
+  await p.click('#tabsbar button >> text=التقارير'); await p.waitForTimeout(400);
+  const day = await p.$eval('#day', e => e.value); ok(!!day, 'report date defaults to today');
+  // expected figures computed independently from the stored sales: cost of رز = 7 (history), others have no cost record
+  const allSales = Object.entries((await store(p)).docs).filter(([k]) => k.startsWith('shops/shopa/sales/')).map(([, v]) => v);
+  const expT = allSales.reduce((a, v) => a + v.total, 0), expC = allSales.reduce((a, v) => a + v.items.reduce((b, i) => b + (i.pid === 'p1' ? 7 * i.q : 0), 0), 0);
+  const num = async id => +(await p.textContent(id)).replace(/,/g, '');
+  ok(await num('#rt') === expT && await num('#rk') === expC && await num('#rf') === expT - expC && await num('#rret') === 0, `manager report: sales ${expT}, cost ${expC}, profit ${expT - expC} (cost from history)`);
+  // ----- returns (manager): stock back up, ledger + audit + counter written, report nets the refund
+  p.on('dialog', d => d.accept(/الكمية/.test(d.message()) ? '1' : /سبب تعديل/.test(d.message()) ? '3' : /سبب الإرجاع/.test(d.message()) ? 'تالف' : ''));
+  await p.click('#tabsbar button >> text=المرتجعات'); await p.waitForTimeout(400);
+  const qBefore = (await store(p)).docs['shops/shopa/products/p1'].qty;
+  await p.click('#rlist .inv-card:has-text("رز") button >> nth=0'); await p.waitForTimeout(500);
+  st = await store(p); const retId = Object.keys(st.docs).find(k => k.startsWith('shops/shopa/returns/')); const rid = retId && retId.split('/').pop();
+  ok(rid && st.docs['shops/shopa/products/p1'].qty === qBefore + 1 && st.docs[retId].q === 1 && st.docs[retId].amount === 10 && st.docs[retId].by === 'MGRA', 'return: stock +1, return doc with refund amount and user');
+  ok(st.docs['shops/shopa/stockMoves/' + rid + '_p1'].reason === 'return' && st.docs['shops/shopa/audit/' + rid].kind === 'return' && Object.keys(st.docs).some(k => /saleReturns\/.+_p1$/.test(k)), 'return: movement (reason return) + audit + per-line counter written');
+  await p.click('#tabsbar button >> text=التقارير'); await p.waitForTimeout(400);
+  ok(await num('#rret') === 10 && await num('#rt') === expT - 10 && await num('#rk') === expC - 7, 'report nets the return: sales -10, cost -7 (return not counted as profit)');
+  // ----- audited price edit + manual stock adjustment with reason
+  await p.click('#tabsbar button >> text=المخزون'); await p.waitForTimeout(300);
+  const row = p.locator('#ib tr', { hasText: 'سكر' }); await row.locator('input').nth(2).fill('5'); await row.locator('input').nth(2).dispatchEvent('change'); await p.waitForTimeout(400);
+  st = await store(p); const au = Object.entries(st.docs).filter(([k]) => k.startsWith('shops/shopa/audit/')).map(([, v]) => v);
+  ok(st.docs['shops/shopa/products/p2'].price === 5 && au.some(a => a.kind === 'product-edit' && a.target === 'p2' && a.detail.field === 'price' && a.detail.from === 4 && a.detail.to === 5), 'price edit wrote an audit entry (from 4 to 5)');
+  await row.locator('input').nth(3).fill('11'); await row.locator('input').nth(3).dispatchEvent('change'); await p.waitForTimeout(500);
+  st = await store(p); const adj = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/shopa/stockMoves/') && v.pid === 'p2' && v.reason === 'correction');
+  ok(st.docs['shops/shopa/products/p2'].qty === 11 && adj && adj[1].delta === 11 - 1 && adj[1].by === 'MGRA', 'manual stock change: qty 11, movement delta +10 with reason and user');
+  ok(Object.values(st.docs).some(v => v.kind === 'stock-adjust' && v.target === 'p2'), 'manual stock change wrote an audit entry');
+  await p.click('#tabsbar button >> text=السجل'); await p.waitForTimeout(400);
+  ok((await p.locator('#lmv tr').count()) >= 3 && (await p.locator('#lau tr').count()) >= 3, 'log tab lists movements and audit entries');
+  await p.click('#tabsbar button >> text=الحسابات'); await p.fill('#anm', 'علي'); await p.fill('#aun', 'ali'); await p.fill('#apw', 'Temp12345'); await p.click('#aadd'); await p.waitForTimeout(400);
+  st = await store(p); const mem = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/shopa/members/') && v.username === 'ali');
+  ok(mem && mem[1].role === 'cashier' && mem[1].authEmail === E('ali', 'shopa') && mem[1].mustChangePassword === true && mem[1].active === true, 'cashier member doc created (role/authEmail/mustChange/active)');
+  ok(st.users.includes(E('ali', 'shopa')), 'Auth user created via secondary app; manager stays signed in: ' + (await p.textContent('#st')));
+  ok(!JSON.stringify(st.docs).includes('Temp12345'), 'temporary password is never stored in Firestore');
+  // disable cashier
+  await p.click('#alist .inv-card:has-text("ali") >> text=تعطيل'); await p.waitForTimeout(300);
+  ok((await store(p)).docs[mem[0]].active === false, 'manager can disable a cashier');
+  // add a product with cost => cost goes to productCosts, never into the product doc
+  await p.click('#tabsbar button >> text=المخزون'); await p.fill('#pn', 'زيت'); await p.fill('#pc', '12'); await p.fill('#pp', '15'); await p.fill('#pq', '6'); await p.click('#padd'); await p.waitForTimeout(400);
+  st = await store(p); const np = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/shopa/products/') && v.name === 'زيت');
+  ok(np && !('cost' in np[1]) && np[1].qty === 6 && np[1].price === 15 && np[1].lastAudit, 'new product doc has no cost field and points at its audit entry');
+  ok(st.docs['shops/shopa/stockMoves/' + np[1].lastAudit + '_' + np[0].split('/').pop()].reason === 'initial' && st.docs['shops/shopa/audit/' + np[1].lastAudit].kind === 'product-create', 'new product: opening-stock movement + product-create audit');
+  ok(st.docs['shops/shopa/productCosts/' + np[0].split('/').pop()].history[0].cost === 12, 'cost stored in productCosts (manager-only path)');
+  ok(p.errs.length === 0, 'no JS errors (manager): ' + p.errs.join('|'));
+
+  // 4) forced password change on first login
+  await p.click('#out'); await login(p, 'shopa', 'newb', 'temp12345');
+  ok(!(await p.$eval('#chg', e => e.classList.contains('hide'))), 'first login shows the change-password screen');
+  await p.fill('#np1', 'short'); await p.fill('#np2', 'short'); await p.click('#npb'); ok((await p.textContent('#nperr')).includes('8'), 'weak new password rejected');
+  await p.fill('#np1', 'MyNewPass123'); await p.fill('#np2', 'MyNewPass123'); await p.click('#npb'); await p.waitForTimeout(400);
+  st = await store(p); ok(st.docs['shops/shopa/members/casNew'].mustChangePassword === false && !(await p.$eval('#sell', e => e.classList.contains('hide'))), 'after change: flag cleared and app opens');
+
+  // 5) disabled account is refused at login
+  await p.click('#out'); await login(p, 'shopa', 'ali', 'Temp12345'); ok((await p.textContent('#lerr')).includes('غير مفعّل') && !(await p.$eval('#login', e => e.classList.contains('hide'))), 'disabled cashier is refused and signed out');
+
+  // 6) super admin: only shops tab, creates a shop + first manager, never reads shop business data
+  await p.click('#lg').catch(() => { }); await login(p, 'admin', 'owner', 'rootpass1');
+  const rt = await p.$$eval('#tabsbar button', b => b.map(x => x.textContent)); ok(JSON.stringify(rt) === JSON.stringify(['المحلات']), 'super admin tabs = [shops]');
+  await p.fill('#sc', 'baqala-noor'); await p.fill('#sn', 'بقالة النور'); await p.fill('#smn', 'أبو خالد'); await p.fill('#smp', 'Mgr12345pw'); await p.click('#sadd'); await p.waitForTimeout(500);
+  st = await store(p); ok(st.docs['shops/baqala-noor'] && st.docs['shops/baqala-noor'].active === true, 'shop doc created'); const nm = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/baqala-noor/members/'));
+  ok(nm && nm[1].role === 'manager' && nm[1].authEmail === E('manager', 'baqala-noor'), 'first manager member created with derived email');
+  ok(st.reads.filter(r => r.as === E('owner', 'admin')).every(r => !/\/(products|sales|productCosts|saleCosts)/.test(r.p)), 'super admin UI never read any shop business data');
+  await p.fill('#sc', 'admin'); await p.fill('#sn', 'x'); await p.fill('#smn', 'x'); await p.fill('#smp', 'Mgr12345pw'); await p.click('#sadd'); ok(!(await store(p)).docs['shops/admin'], 'reserved code "admin" refused');
+  ok(p.errs.length === 0, 'no JS errors (super admin): ' + p.errs.join('|'));
+
+  await br.close(); srv.close(); console.log(fails ? `\n${fails} FAILED` : '\nALL UI SMOKE CHECKS PASSED'); process.exit(fails ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(2); });

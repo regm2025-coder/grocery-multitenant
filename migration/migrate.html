@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>أداة ترحيل بيانات المحل (نسخ فقط)</title>
+<style>body{font-family:system-ui,"Tajawal",sans-serif;max-width:760px;margin:20px auto;padding:0 14px;line-height:1.6}
+fieldset{border:1px solid #bbb;border-radius:10px;margin:14px 0}legend{font-weight:700}
+input,textarea,button{font:inherit;padding:8px;margin:3px 0;width:100%;box-sizing:border-box}button{cursor:pointer;width:auto;padding:8px 18px}
+pre{background:#111;color:#cfe;padding:10px;border-radius:8px;overflow:auto;max-height:320px;white-space:pre-wrap}.warn{background:#fff3cd;padding:8px;border-radius:8px}
+.row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px}</style>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script src="transform.js"></script></head><body>
+<h1>أداة ترحيل بيانات المحل (نسخ فقط)</h1>
+<p class="warn"><b>الضمانات:</b> هذه الأداة <b>تقرأ فقط</b> من المشروع القديم (لا تكتب ولا تحذف فيه أبدًا). تكتب فقط في المشروع <b>الجديد</b>، وبمعرّفات ثابتة (إعادة التشغيل لا تكرر شيئًا). الكتابة لا تعمل إلا إذا فتحتَ يدويًا نافذة الترحيل <code>platform/migration</code> في المشروع الجديد. ولا تُنفّذ قبل موافقتك الصريحة المنفصلة.</p>
+
+<fieldset><legend>1) المشروع القديم (قراءة فقط)</legend>
+<label>إعدادات Firebase القديم (JSON)</label>
+<textarea id="oc" rows="5" dir="ltr">{"apiKey":"AIzaSyAOBYV2K_1QpJjhFurGzLRrUK-Py2w21Zk","authDomain":"grocery-f7838.firebaseapp.com","projectId":"grocery-f7838","appId":"1:1021722496996:web:93cd50dbdd08d3deeac1f1"}</textarea>
+<div class="row"><input id="oe" dir="ltr" placeholder="إيميل حسابك القديم"><input id="op" type="password" dir="ltr" placeholder="كلمة السر"><button id="oload">قراءة وتحليل (تجربة جافة)</button></div></fieldset>
+
+<fieldset><legend>2) المشروع الجديد (المدير العام)</legend>
+<label>إعدادات Firebase الجديد (JSON)</label><textarea id="nc" rows="5" dir="ltr" placeholder='{"apiKey":"...","authDomain":"...","projectId":"..."}'></textarea>
+<div class="row"><input id="ns" dir="ltr" placeholder="رمز المحل الجديد (shopId)"><input id="nu" dir="ltr" value="owner"><input id="np" type="password" dir="ltr" placeholder="كلمة سر المدير العام"></div>
+<button id="nlogin">دخول المدير العام</button></fieldset>
+
+<fieldset><legend>3) النتيجة والتنفيذ</legend>
+<pre id="rep">لم تُنفَّذ أي خطوة بعد.</pre>
+<button id="dl" disabled>تنزيل نسخة JSON من البيانات المحوّلة (للمراجعة والاحتفاظ)</button>
+<p><label><input type="checkbox" id="ok" style="width:auto"> راجعتُ التقرير وأوافق على كتابة نسخة في المشروع الجديد (البيانات القديمة لا تُمسّ)</label></p>
+<input id="cf" placeholder='اكتب: نفّذ الترحيل'><button id="go" disabled>تنفيذ النسخ</button></fieldset>
+
+<fieldset><legend>4) التحقق (بحساب مدير المحل الجديد)</legend>
+<div class="row"><input id="vu" dir="ltr" placeholder="اسم مستخدم المدير"><input id="vp" type="password" dir="ltr" placeholder="كلمة السر"><button id="vgo" disabled>تحقق من تطابق الأعداد والمجاميع</button></div></fieldset>
+
+<script>
+const $=id=>document.getElementById(id);let plan=null,newApp=null,oldApp=null;
+const log=m=>{$('rep').textContent+='\n'+m};const show=m=>{$('rep').textContent=m};
+const cfg=id=>{const t=$(id).value;const a=t.indexOf('{'),b=t.lastIndexOf('}');return JSON.parse(t.slice(a,b+1))};
+const email=(u,s)=>u+'@'+s+'.pos.invalid';
+
+/* ===== القديم: قراءة فقط. يُمنع هنا أي set/update/delete/add/batch (يتحقق منه اختبار آلي) ===== */
+$('oload').onclick=async()=>{
+  try{
+    show('جارٍ القراءة من المشروع القديم...');
+    oldApp=firebase.initializeApp(cfg('oc'),'old');
+    await oldApp.auth().signInWithEmailAndPassword($('oe').value.trim(),$('op').value);
+    const oldDb=oldApp.firestore();
+    const ps=await oldDb.collection('products').get(), ds=await oldDb.collection('days').get();
+    const legacy={products:ps.docs.map(d=>d.data()).filter(p=>p&&p.id),days:{}};
+    ds.docs.forEach(d=>legacy.days[d.id]=d.data().invoices||[]);
+    plan=Transform.transform(legacy);
+    const r=plan.report;
+    show('تجربة جافة (لم يُكتب شيء):\n'+
+      'أصناف: '+r.products+'\nفواتير: '+r.sales+'\nبنود: '+r.saleItems+
+      '\nمجموع المبيعات في القديم: '+r.legacyTotal+'\nمجموع المبيعات المنقول: '+r.migratedTotal+
+      '\nفواتير مرفوضة: '+r.skipped.length+'\nتحذيرات: '+r.warnings.length+
+      (r.skipped.length?'\n\nالمرفوضة:\n'+JSON.stringify(r.skipped,null,1):'')+(r.warnings.length?'\n\nالتحذيرات:\n'+JSON.stringify(r.warnings,null,1):''));
+    $('dl').disabled=false;
+  }catch(e){show('فشلت القراءة: '+(e.code||e.message))}
+};
+$('dl').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(plan,null,1)],{type:'application/json'}));a.download='migration-plan.json';a.click()};
+
+/* ===== الجديد ===== */
+$('nlogin').onclick=async()=>{
+  try{
+    newApp=firebase.initializeApp(cfg('nc'),'new');
+    await newApp.auth().signInWithEmailAndPassword(email($('nu').value.trim().toLowerCase(),'admin'),$('np').value);
+    log('تم دخول المدير العام في المشروع الجديد.');$('vgo').disabled=false;upd();
+  }catch(e){log('فشل الدخول: '+(e.code||e.message))}
+};
+const upd=()=>{$('go').disabled=!(plan&&newApp&&$('ok').checked&&$('cf').value.trim()==='نفّذ الترحيل'&&$('ns').value.trim())};
+['ok','cf','ns'].forEach(i=>$(i).oninput=upd);$('ok').onchange=upd;
+
+$('go').onclick=async()=>{
+  const shop=$('ns').value.trim().toLowerCase(),db=newApp.firestore(),TS=firebase.firestore.Timestamp;
+  $('go').disabled=true;
+  try{
+    const ops=[];
+    plan.products.forEach(p=>{ops.push([db.doc(`shops/${shop}/products/${p.id}`),{...p.doc,updatedAt:TS.now()}]);
+      ops.push([db.doc(`shops/${shop}/productCosts/${p.id}`),{history:p.costDoc.history.map(h=>({from:TS.fromMillis(h.from),cost:h.cost}))}])});
+    plan.sales.forEach(s=>{ops.push([db.doc(`shops/${shop}/sales/${s.id}`),{...s.doc,t:TS.fromMillis(s.doc.t)}]);
+      ops.push([db.doc(`shops/${shop}/saleCosts/${s.id}`),s.costs])});
+    log('عدد الكتابات: '+ops.length+' (دفعات من 400)');
+    for(let i=0;i<ops.length;i+=400){const b=db.batch();ops.slice(i,i+400).forEach(([r,d])=>b.set(r,d));await b.commit();log('تمت '+Math.min(i+400,ops.length)+' / '+ops.length)}
+    log('انتهى النسخ. أغلق نافذة الترحيل يدويًا، ثم نفّذ خطوة التحقق (4).');
+  }catch(e){log('توقف التنفيذ: '+(e.code||e.message)+'\n(آمن: إعادة التشغيل تكمل بنفس المعرّفات بلا تكرار، والقديم لم يُمس)')}
+};
+
+$('vgo').onclick=async()=>{
+  try{
+    const shop=$('ns').value.trim().toLowerCase(),app=firebase.initializeApp(cfg('nc'),'verify');
+    await app.auth().signInWithEmailAndPassword(email($('vu').value.trim().toLowerCase(),shop),$('vp').value);
+    const db=app.firestore();
+    const ps=await db.collection(`shops/${shop}/products`).get();
+    const ss=await db.collection(`shops/${shop}/sales`).where('legacy','==',true).get();
+    let tot=0;ss.docs.forEach(d=>tot+=d.data().total);tot=Math.round(tot*100)/100;
+    const r=plan.report;const q=Object.fromEntries(ps.docs.map(d=>[d.id,d.data().qty]));
+    const badQ=plan.products.filter(p=>q[p.id]!==p.doc.qty).map(p=>p.id);
+    log('\nتحقق:\nأصناف: '+ps.size+' (المتوقع '+r.products+') '+(ps.size>=r.products?'✓':'✗')+
+        '\nفواتير مرحّلة: '+ss.size+' (المتوقع '+r.sales+') '+(ss.size===r.sales?'✓':'✗')+
+        '\nالمجموع: '+tot+' (المتوقع '+r.migratedTotal+') '+(tot===r.migratedTotal?'✓':'✗')+
+        '\nكميات مخالفة: '+badQ.length+' (قد تكون مبيعات جديدة بعد الترحيل)');
+  }catch(e){log('فشل التحقق: '+(e.code||e.message))}
+};
+</script></body></html>

@@ -1,0 +1,422 @@
+rules_version = '2';
+
+// ============================================================================
+//  Grocery POS — multi-tenant Firestore rules  (PROPOSED — NOT PUBLISHED)
+//  Roles: super admin (admins/{uid}), manager, cashier. Isolation is path-based:
+//  everything a shop owns lives under shops/{shopId}/...
+// ============================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- path helpers ----------
+    function shopPath(s)      { return /databases/$(database)/documents/shops/$(s); }
+    function memberPath(s, u) { return /databases/$(database)/documents/shops/$(s)/members/$(u); }
+    function salePath(s, id)  { return /databases/$(database)/documents/shops/$(s)/sales/$(id); }
+    function adminPath(u)     { return /databases/$(database)/documents/admins/$(u); }
+    function migrationPath()  { return /databases/$(database)/documents/platform/migration; }
+    function productPath(s, p){ return /databases/$(database)/documents/shops/$(s)/products/$(p); }
+    function movePath(s, id)  { return /databases/$(database)/documents/shops/$(s)/stockMoves/$(id); }
+    function auditPath(s, id) { return /databases/$(database)/documents/shops/$(s)/audit/$(id); }
+    function returnPath(s, id){ return /databases/$(database)/documents/shops/$(s)/returns/$(id); }
+    function srPath(s, id)    { return /databases/$(database)/documents/shops/$(s)/saleReturns/$(id); }
+
+    // ---------- identity helpers ----------
+    function signedIn() { return request.auth != null; }
+
+    // Super admin = a doc admins/{uid} created by hand in the console (clients can never write it).
+    function isSuperAdmin() { return signedIn() && exists(adminPath(request.auth.uid)); }
+
+    // The membership doc exists AND is bound to the Auth account's email.
+    // get() on a missing doc is an evaluation error => the rule denies (and it costs 1 access call, not 2).
+    function hasMembershipDoc(s) {
+      return signedIn()
+        && get(memberPath(s, request.auth.uid)).data.authEmail == request.auth.token.email;
+    }
+    // Active member of an active shop. Open self-sign-up creates Auth accounts, but
+    // without a membership doc they get nothing.
+    function isActiveMember(s) {
+      return hasMembershipDoc(s)
+        && get(memberPath(s, request.auth.uid)).data.active == true
+        && get(shopPath(s)).data.active == true;
+    }
+    function isManager(s) {
+      return isActiveMember(s) && get(memberPath(s, request.auth.uid)).data.role == 'manager';
+    }
+    function myName(s) { return get(memberPath(s, request.auth.uid)).data.displayName; }
+
+    // ---------- generic validators ----------
+    function onlyKeys(allowed)  { return request.resource.data.keys().hasOnly(allowed); }
+    function hasKeys(required)  { return request.resource.data.keys().hasAll(required); }
+    function validText(v, maxLen) { return v is string && v.size() > 0 && v.size() <= maxLen; }
+
+    // ---------- shop id / member / product / sale validators ----------
+    function validShopId(s) {
+      return s.matches('^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$')
+        && !(s in ['admin', 'platform', 'root', 'system', 'test', 'null']);
+    }
+
+    function validNewMember(s, role) {
+      let d = request.resource.data;
+      return onlyKeys(['username','displayName','role','active','authEmail','mustChangePassword','createdAt','createdBy'])
+        && hasKeys(['username','displayName','role','active','authEmail','mustChangePassword','createdAt','createdBy'])
+        && d.username is string && d.username.matches('^[a-z0-9][a-z0-9._-]{1,30}$')
+        && validText(d.displayName, 60)
+        && d.role == role
+        && d.active == true
+        && d.authEmail == d.username + '@' + s + '.pos.invalid'
+        && d.mustChangePassword == true
+        && d.createdAt == request.time
+        && d.createdBy == request.auth.uid;
+    }
+
+    // A manager may only touch cashier accounts, and only these fields.
+    function managerEditsCashier() {
+      let d = request.resource.data;
+      let b = resource.data;
+      return b.role == 'cashier' && d.role == 'cashier'
+        && d.diff(b).affectedKeys().hasOnly(['active','displayName','mustChangePassword'])
+        && d.active is bool && validText(d.displayName, 60) && d.mustChangePassword is bool;
+    }
+    function superAdminEditsMember() {
+      let d = request.resource.data;
+      return d.diff(resource.data).affectedKeys().hasOnly(['active','displayName','role','mustChangePassword'])
+        && d.active is bool && validText(d.displayName, 60)
+        && d.role in ['manager','cashier'] && d.mustChangePassword is bool;
+    }
+    function selfClearsMustChange(m) {
+      return signedIn() && request.auth.uid == m
+        && resource.data.mustChangePassword == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChangePassword'])
+        && request.resource.data.mustChangePassword == false;
+    }
+
+    // ====================== products / sales / stock / returns / audit ======================
+    // LIMITS OF RULES-ONLY ENFORCEMENT (free plan, no Cloud Functions):
+    //  * rules have no loops, so an invoice is capped at 6 lines (slots 0..5 are checked explicitly);
+    //  * every request may make only a few document-access calls (10 per operation, 20 per batch),
+    //    which is the other reason for the cap. The tests include the boundary (6 ok / 7 refused).
+
+    // ids that get concatenated into document paths must be plain strings without '/'
+    function safeId(x) { return x is string && x.size() > 0 && x.size() <= 100 && !x.matches('.*/.*'); }
+
+    // Product docs are cashier-readable: NO cost/profit key may ever exist here.
+    function validProduct() {
+      let d = request.resource.data;
+      return onlyKeys(['name','code','price','qty','active','updatedAt','lastSale','lastLine','lastAudit','lastReturn'])
+        && hasKeys(['name','price','qty'])
+        && validText(d.name, 100)
+        && d.price is number && d.price >= 0
+        && d.qty is int && d.qty >= 0
+        && (!('code' in d)       || (d.code is string && d.code.size() <= 64))
+        && (!('active' in d)     || d.active is bool)
+        && (!('updatedAt' in d)  || d.updatedAt is timestamp)
+        && (!('lastSale' in d)   || safeId(d.lastSale))
+        && (!('lastLine' in d)   || (d.lastLine is int && d.lastLine >= 0 && d.lastLine < 6))
+        && (!('lastAudit' in d)  || safeId(d.lastAudit))
+        && (!('lastReturn' in d) || safeId(d.lastReturn));
+    }
+
+    // ---- sale lines (explicit slots 0..5) ----
+    function lineOk(it, i) {
+      return i >= it.size() || (it[i] is map
+        && it[i].keys().hasOnly(['pid','n','p','q']) && it[i].keys().hasAll(['pid','n','p','q'])
+        && safeId(it[i].pid) && it[i].n is string && it[i].n.size() <= 100
+        && it[i].p is number && it[i].p >= 0
+        && it[i].q is int && it[i].q > 0 && it[i].q <= 100000);
+    }
+    function lineAmt(it, i) { return i < it.size() ? it[i].p * it[i].q : 0; }
+    // every line must be matched by a product update in the SAME batch that points back at this sale and line
+    function lineBound(s, sid, it, i) {
+      return i >= it.size()
+        || (getAfter(productPath(s, it[i].pid)).data.lastSale == sid
+            && getAfter(productPath(s, it[i].pid)).data.lastLine == i);
+    }
+
+    // Sales carry NO cost. total is VERIFIED against the lines; prices are verified by the stock decrement
+    // (it must equal the product's current price). Immutable once written.
+    function validSale(s, sid) {
+      let d = request.resource.data;
+      let it = d.items;
+      return onlyKeys(['t','uid','by','items','n','total'])
+        && hasKeys(['t','uid','by','items','n','total'])
+        && d.t == request.time
+        && d.uid == request.auth.uid
+        && d.by == myName(s)
+        && it is list && it.size() >= 1 && it.size() <= 6 && d.n == it.size()
+        && lineOk(it,0) && lineOk(it,1) && lineOk(it,2) && lineOk(it,3) && lineOk(it,4) && lineOk(it,5)
+        && d.total is number
+        && math.abs(d.total - (lineAmt(it,0) + lineAmt(it,1) + lineAmt(it,2) + lineAmt(it,3) + lineAmt(it,4) + lineAmt(it,5))) < 0.005
+        && lineBound(s, sid, it, 0) && lineBound(s, sid, it, 1) && lineBound(s, sid, it, 2)
+        && lineBound(s, sid, it, 3) && lineBound(s, sid, it, 4) && lineBound(s, sid, it, 5);
+    }
+
+    // A cashier may change ONLY qty (downwards), lastSale and lastLine, and only inside the same batch that
+    // creates (a) the sale doc whose line #lastLine is this product with the exact quantity and the CURRENT
+    // price, and (b) the stock-movement doc for it. A sale id that already exists can never be reused.
+    function saleDecrement(s, p) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let sale = getAfter(salePath(s, d.lastSale)).data;
+      return 'lastSale' in d
+        && d.diff(b).affectedKeys().hasOnly(['qty','lastSale','lastLine'])
+        && d.lastSale != b.get('lastSale', '')
+        && d.qty is int && d.qty >= 0 && d.qty < b.qty
+        && d.lastSale is string && d.lastLine is int && d.lastLine >= 0 && d.lastLine < 6
+        && !exists(salePath(s, d.lastSale))
+        && existsAfter(salePath(s, d.lastSale))
+        && sale.uid == request.auth.uid
+        && sale.items[d.lastLine].pid == p
+        && sale.items[d.lastLine].q == b.qty - d.qty
+        && sale.items[d.lastLine].p == b.price
+        && existsAfter(movePath(s, d.lastSale + '_' + p))
+        && getAfter(movePath(s, d.lastSale + '_' + p)).data.reason == 'sale'
+        && getAfter(movePath(s, d.lastSale + '_' + p)).data.delta == -sale.items[d.lastLine].q;
+    }
+
+    // Manager edits (name, code, price, active, manual stock changes) always need a fresh, unused audit doc.
+    // A qty change additionally needs a stock-movement doc with the exact delta.
+    function managerProductEdit(s, p) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let au = getAfter(auditPath(s, d.lastAudit)).data;
+      return validProduct()
+        && d.diff(b).affectedKeys().hasOnly(['name','code','price','qty','active','updatedAt','lastAudit'])
+        && 'lastAudit' in d && d.lastAudit != b.get('lastAudit', '')
+        && !exists(auditPath(s, d.lastAudit))
+        && existsAfter(auditPath(s, d.lastAudit))
+        && au.uid == request.auth.uid && au.target == p
+        && au.kind in ['product-edit', 'stock-adjust']
+        && (d.qty == b.qty
+            || (au.kind == 'stock-adjust'
+                && existsAfter(movePath(s, d.lastAudit + '_' + p))
+                && getAfter(movePath(s, d.lastAudit + '_' + p)).data.delta == d.qty - b.qty));
+    }
+    function managerProductCreate(s, p) {
+      let d = request.resource.data;
+      let au = getAfter(auditPath(s, d.lastAudit)).data;
+      return validProduct()
+        && !('lastSale' in d) && !('lastLine' in d) && !('lastReturn' in d)
+        && 'lastAudit' in d
+        && !exists(auditPath(s, d.lastAudit))
+        && existsAfter(auditPath(s, d.lastAudit))
+        && au.uid == request.auth.uid && au.target == p && au.kind == 'product-create'
+        && (d.qty == 0
+            || (existsAfter(movePath(s, d.lastAudit + '_' + p))
+                && getAfter(movePath(s, d.lastAudit + '_' + p)).data.delta == d.qty
+                && getAfter(movePath(s, d.lastAudit + '_' + p)).data.reason == 'initial'));
+    }
+    function managerProductDelete(s, p) {
+      return !exists(auditPath(s, 'del_' + p))
+        && existsAfter(auditPath(s, 'del_' + p))
+        && getAfter(auditPath(s, 'del_' + p)).data.kind == 'product-delete'
+        && getAfter(auditPath(s, 'del_' + p)).data.target == p
+        && getAfter(auditPath(s, 'del_' + p)).data.uid == request.auth.uid;
+    }
+
+    // Return: stock goes back UP only with a matching return doc (manager only), which is itself capped by the
+    // per-sale-line cumulative counter (saleReturns).
+    function returnIncrement(s, p) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let ret = getAfter(returnPath(s, d.lastReturn)).data;
+      return 'lastReturn' in d
+        && d.diff(b).affectedKeys().hasOnly(['qty','lastReturn'])
+        && d.lastReturn != b.get('lastReturn', '')
+        && d.qty is int
+        && !exists(returnPath(s, d.lastReturn))
+        && existsAfter(returnPath(s, d.lastReturn))
+        && ret.pid == p
+        && d.qty - b.qty == ret.q
+        && existsAfter(movePath(s, d.lastReturn + '_' + p))
+        && getAfter(movePath(s, d.lastReturn + '_' + p)).data.reason == 'return'
+        && getAfter(movePath(s, d.lastReturn + '_' + p)).data.delta == ret.q;
+    }
+
+    function validReturn(s, r) {
+      let d = request.resource.data;
+      let sale = get(salePath(s, d.saleId)).data;
+      return onlyKeys(['saleId','pid','line','q','amount','reason','by','uid','t'])
+        && hasKeys(['saleId','pid','line','q','amount','reason','by','uid','t'])
+        && safeId(d.saleId) && safeId(d.pid) && d.line is int && d.line >= 0 && d.line < 500
+        && d.q is int && d.q > 0 && validText(d.reason, 200)
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && sale.items[d.line].pid == d.pid && d.q <= sale.items[d.line].q
+        && d.amount is number && math.abs(d.amount - d.q * sale.items[d.line].p) < 0.005
+        && existsAfter(srPath(s, d.saleId + '_' + d.pid))
+        && getAfter(srPath(s, d.saleId + '_' + d.pid)).data.lastReturn == r
+        && existsAfter(auditPath(s, r))
+        && getAfter(auditPath(s, r)).data.kind == 'return';
+    }
+    function validSaleReturns(s, id) {
+      let d = request.resource.data;
+      let prev = resource == null ? 0 : resource.data.q;
+      let ret = getAfter(returnPath(s, d.lastReturn)).data;
+      let sale = get(salePath(s, d.saleId)).data;
+      return onlyKeys(['saleId','pid','line','q','lastReturn'])
+        && hasKeys(['saleId','pid','line','q','lastReturn'])
+        && d.saleId is string && d.pid is string && d.line is int && d.line >= 0 && d.line < 500
+        && id == d.saleId + '_' + d.pid
+        && (resource == null || (resource.data.line == d.line && resource.data.saleId == d.saleId && resource.data.pid == d.pid))
+        && d.q is int && d.q > 0 && d.lastReturn is string
+        && !exists(returnPath(s, d.lastReturn))
+        && existsAfter(returnPath(s, d.lastReturn))
+        && ret.saleId == d.saleId && ret.pid == d.pid && ret.line == d.line
+        && d.q - prev == ret.q
+        && sale.items[d.line].pid == d.pid
+        && d.q <= sale.items[d.line].q;
+    }
+
+    // Stock movements: append-only ledger (who, when, why, how much). The id is <ref>_<pid>.
+    function validMove(s, m) {
+      let d = request.resource.data;
+      return onlyKeys(['pid','name','delta','reason','ref','line','by','uid','t'])
+        && hasKeys(['pid','name','delta','reason','ref','by','uid','t'])
+        && d.pid is string && validText(d.name, 100) && d.ref is string
+        && d.delta is int && d.delta != 0
+        && m == d.ref + '_' + d.pid
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && ((d.reason == 'sale' && d.delta < 0 && d.line is int && d.line >= 0 && d.line < 6
+              && existsAfter(salePath(s, d.ref))
+              && getAfter(salePath(s, d.ref)).data.uid == request.auth.uid
+              && getAfter(salePath(s, d.ref)).data.items[d.line].pid == d.pid
+              && d.delta == -getAfter(salePath(s, d.ref)).data.items[d.line].q)
+            || (d.reason == 'return' && isManager(s) && d.delta > 0
+              && existsAfter(returnPath(s, d.ref))
+              && getAfter(returnPath(s, d.ref)).data.pid == d.pid
+              && d.delta == getAfter(returnPath(s, d.ref)).data.q)
+            || (d.reason in ['initial','restock','adjust','damage','correction'] && isManager(s)
+              && existsAfter(auditPath(s, d.ref))
+              && getAfter(auditPath(s, d.ref)).data.target == d.pid));
+    }
+
+    // Audit log: manager-only, append-only, server time, real identity.
+    function validAudit(s) {
+      let d = request.resource.data;
+      return onlyKeys(['kind','target','detail','by','uid','t'])
+        && hasKeys(['kind','target','detail','by','uid','t'])
+        && d.kind in ['product-create','product-edit','product-delete','stock-adjust','return','member-create','member-update']
+        && d.target is string && d.target.size() > 0
+        && d.detail is map && d.detail.size() <= 20
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s);
+    }
+
+    // Manager-only cost history: { history: [ {from: <timestamp>, cost: <number>} ... ], lastAudit }.
+    // Every cost change needs a fresh audit doc for this product.
+    function validCosts(s, p) {
+      let d = request.resource.data;
+      let au = getAfter(auditPath(s, d.lastAudit)).data;
+      return onlyKeys(['history','lastAudit']) && hasKeys(['history','lastAudit'])
+        && d.history is list && d.history.size() >= 1 && d.history.size() <= 500
+        && d.lastAudit is string
+        && !exists(auditPath(s, d.lastAudit))
+        && existsAfter(auditPath(s, d.lastAudit))
+        && au.uid == request.auth.uid && au.target == p
+        && au.kind in ['product-create', 'product-edit', 'stock-adjust'];
+    }
+
+    // One-time migration window: opened by hand in the console (platform/migration).
+    function migrationOpen(s) {
+      return isSuperAdmin()
+        && exists(migrationPath())
+        && get(migrationPath()).data.enabled == true
+        && get(migrationPath()).data.shopId == s;
+    }
+
+    // ======================= platform =======================
+    match /admins/{a} {
+      allow get: if signedIn() && request.auth.uid == a;     // lets the app detect "I am super admin"
+      allow list, create, update, delete: if false;          // console only
+    }
+    match /platform/{docId} {
+      allow get: if isSuperAdmin();
+      allow list, create, update, delete: if false;          // console only
+    }
+
+    // ======================= shops =======================
+    match /shops/{s} {
+      allow get: if isSuperAdmin() || hasMembershipDoc(s);
+      allow list: if isSuperAdmin();        // super admin's shop directory
+      allow create: if isSuperAdmin() && validShopId(s)
+        && onlyKeys(['name','active','createdAt','createdBy'])
+        && hasKeys(['name','active','createdAt','createdBy'])
+        && validText(request.resource.data.name, 80)
+        && request.resource.data.active == true
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update: if isSuperAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','active'])
+        && validText(request.resource.data.name, 80)
+        && request.resource.data.active is bool;
+      allow delete: if false;
+
+      // ---------- members ----------
+      match /members/{m} {
+        allow get: if isSuperAdmin() || (signedIn() && request.auth.uid == m) || isManager(s);
+        allow list: if isSuperAdmin() || isManager(s);
+        allow create: if (isSuperAdmin() && validNewMember(s, 'manager'))
+                      || (isManager(s)   && validNewMember(s, 'cashier'));
+        allow update: if (isSuperAdmin() && superAdminEditsMember())
+                      || (isManager(s)   && managerEditsCashier())
+                      || selfClearsMustChange(m);
+        allow delete: if false;   // deactivate instead (active=false)
+      }
+
+      // ---------- products (no cost fields allowed) ----------
+      match /products/{p} {
+        allow read: if isActiveMember(s);
+        allow create: if isManager(s) && managerProductCreate(s, p);
+        allow update: if (isManager(s) && managerProductEdit(s, p))
+                      || (isManager(s) && returnIncrement(s, p))
+                      || (isActiveMember(s) && saleDecrement(s, p));
+        allow delete: if isManager(s) && managerProductDelete(s, p);
+      }
+
+      // ---------- manager-only financial data ----------
+      match /productCosts/{p} {
+        allow read: if isManager(s);
+        allow delete: if isManager(s) && managerProductDelete(s, p);
+        allow create, update: if isManager(s) && validCosts(s, p);
+      }
+      match /saleCosts/{id}  { allow read: if isManager(s); allow write: if false; }
+      match /dailyFin/{id}   { allow read, write: if isManager(s); }
+      // ---------- sales (immutable; total verified; cashier sees only their own) ----------
+      match /sales/{id} {
+        allow get, list: if isManager(s)
+                         || (isActiveMember(s) && resource.data.uid == request.auth.uid);
+        allow create: if isActiveMember(s) && validSale(s, id);
+        allow update, delete: if false;
+      }
+
+      // ---------- stock ledger, returns, audit (manager-readable only) ----------
+      match /stockMoves/{m} {
+        allow read: if isManager(s);
+        allow create: if isActiveMember(s) && validMove(s, m);
+        allow update, delete: if false;
+      }
+      match /returns/{r} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && validReturn(s, r);
+        allow update, delete: if false;
+      }
+      match /saleReturns/{id} {
+        allow read: if isManager(s);
+        allow create, update: if isManager(s) && validSaleReturns(s, id);
+        allow delete: if false;
+      }
+      match /audit/{a} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && validAudit(s);
+        allow update, delete: if false;
+      }
+    }
+
+    // One-time migration writes (super admin only, only while platform/migration is open for that shop).
+    match /shops/{s}/{coll}/{id} {
+      allow create, update: if coll in ['products','productCosts','sales','saleCosts','dailyFin']
+                            && migrationOpen(s);
+    }
+
+    // Everything else: denied.
+    match /{document=**} { allow read, write: if false; }
+  }
+}
