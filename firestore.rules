@@ -130,20 +130,18 @@ service cloud.firestore {
     }
 
     // ---- sale lines (explicit slots 0..5) ----
-    function lineOk(it, i) {
-      return i >= it.size() || (it[i] is map
-        && it[i].keys().hasOnly(['pid','n','p','q']) && it[i].keys().hasAll(['pid','n','p','q'])
-        && safeId(it[i].pid) && it[i].n is string && it[i].n.size() <= 100
-        && it[i].p is number && it[i].p >= 0
-        && it[i].q is int && it[i].q > 0 && it[i].q <= 100000);
+    // Rules are limited to 1000 evaluated expressions per request, so this block is deliberately lean.
+    // p and q need no type checks here: a line only exists if a product update in the same batch points at it,
+    // and saleDecrement() forces  line.pid == product id, line.q == real decrement, line.p == the product's price.
+    // The total check below multiplies p*q, so a non-numeric p/q is an evaluation error => denied.
+    function slotOk(s, sid, it, i) {
+      let x = it[i];
+      let pr = getAfter(productPath(s, x.pid)).data;
+      return x.keys().hasOnly(['pid','n','p','q']) && x.size() == 4
+        && x.n is string && x.n.size() <= 100
+        && pr.lastSale == sid && pr.lastLine == i;
     }
-    function lineAmt(it, i) { return i < it.size() ? it[i].p * it[i].q : 0; }
-    // every line must be matched by a product update in the SAME batch that points back at this sale and line
-    function lineBound(s, sid, it, i) {
-      return i >= it.size()
-        || (getAfter(productPath(s, it[i].pid)).data.lastSale == sid
-            && getAfter(productPath(s, it[i].pid)).data.lastLine == i);
-    }
+    function slotAmt(it, i) { return i < it.size() ? it[i].p * it[i].q : 0; }
 
     // Sales carry NO cost. total is VERIFIED against the lines; prices are verified by the stock decrement
     // (it must equal the product's current price). Immutable once written.
@@ -156,11 +154,11 @@ service cloud.firestore {
         && d.uid == request.auth.uid
         && d.by == myName(s)
         && it is list && it.size() >= 1 && it.size() <= 6 && d.n == it.size()
-        && lineOk(it,0) && lineOk(it,1) && lineOk(it,2) && lineOk(it,3) && lineOk(it,4) && lineOk(it,5)
+        && (it.size() <= 0 || slotOk(s, sid, it, 0)) && (it.size() <= 1 || slotOk(s, sid, it, 1))
+        && (it.size() <= 2 || slotOk(s, sid, it, 2)) && (it.size() <= 3 || slotOk(s, sid, it, 3))
+        && (it.size() <= 4 || slotOk(s, sid, it, 4)) && (it.size() <= 5 || slotOk(s, sid, it, 5))
         && d.total is number
-        && math.abs(d.total - (lineAmt(it,0) + lineAmt(it,1) + lineAmt(it,2) + lineAmt(it,3) + lineAmt(it,4) + lineAmt(it,5))) < 0.005
-        && lineBound(s, sid, it, 0) && lineBound(s, sid, it, 1) && lineBound(s, sid, it, 2)
-        && lineBound(s, sid, it, 3) && lineBound(s, sid, it, 4) && lineBound(s, sid, it, 5);
+        && math.abs(d.total - (slotAmt(it,0) + slotAmt(it,1) + slotAmt(it,2) + slotAmt(it,3) + slotAmt(it,4) + slotAmt(it,5))) < 0.005;
     }
 
     // A cashier may change ONLY qty (downwards), lastSale and lastLine, and only inside the same batch that
