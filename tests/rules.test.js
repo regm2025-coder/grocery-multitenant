@@ -33,9 +33,8 @@ async function seed() {
     await mk('shops/shopa/products/p1', { name: 'رز', code: '111', price: 10, qty: 5, active: true });
     await mk('shops/shopa/products/p2', { name: 'سكر', code: '222', price: 4, qty: 20, active: true });
     await mk('shops/shopb/products/pb1', { name: 'شاي', code: '333', price: 8, qty: 9, active: true });
-    await mk('shops/shopa/productCosts/p1', { history: [{ from: T, cost: 7 }], lastAudit: 'seed' });
+    await mk('shops/shopa/costHistory/h_p1_0', { pid: 'p1', cost: 7, lastAudit: 'seed', by: 'MGRA', uid: 'mgrA', t: T });
     await mk('shops/shopa/saleCosts/s0', { items: { p1: 7 } });
-    await mk('shops/shopa/dailyFin/2026-01-01', { cost: 1 });
     await mk('shops/shopa/sales/s0', { t: T, uid: 'casA1', by: 'CAS1', items: [{ pid: 'p1', n: 'رز', p: 10, q: 1 }], n: 1, total: 10 });
     await mk('shops/shopa/sales/sP', { t: T, uid: 'casA1', by: 'CAS1', items: [{ pid: 'p2', n: 'سكر', p: 4, q: 3 }], n: 1, total: 12 });
     await mk('shops/shopa/sales/s9', { t: T, uid: 'casA2', by: 'CAS2', items: [{ pid: 'p2', n: 'سكر', p: 4, q: 1 }], n: 1, total: 4 });
@@ -81,7 +80,7 @@ test('signed-up stranger (open sign-up) has no access to any shop', async () => 
   await assertFails(getDoc(D(eve(), 'shops/shopa/products/p1')));
   await assertFails(getDocs(collection(eve(), 'shops/shopa/products')));
   await assertFails(getDoc(D(eve(), 'shops/shopa/sales/s0')));
-  await assertFails(getDoc(D(eve(), 'shops/shopa/productCosts/p1')));
+  await assertFails(getDoc(D(eve(), 'shops/shopa/costHistory/h_p1_0')));
   await assertFails(getDoc(D(eve(), 'shops/shopa')));
 });
 test('stranger cannot grant themselves a membership', async () => {
@@ -98,7 +97,7 @@ test('manager of shop A cannot read or write shop B', async () => {
   await assertFails(getDoc(D(mgrA(), 'shops/shopb/products/pb1')));
   await assertFails(getDocs(collection(mgrA(), 'shops/shopb/sales')));
   await assertFails(setDoc(D(mgrA(), 'shops/shopb/products/zz'), { name: 'z', price: 1, qty: 1 }));
-  await assertFails(getDoc(D(mgrA(), 'shops/shopb/productCosts/p1')));
+  await assertFails(getDoc(D(mgrA(), 'shops/shopb/costHistory/h_p1_0')));
 });
 test('cashier of shop B cannot read shop A', async () => {
   await assertFails(getDoc(D(casB(), 'shops/shopa/products/p1')));
@@ -131,8 +130,7 @@ test('super admin can create a MANAGER but not a cashier, in any shop', async ()
 test('super admin is isolated from shop business data', async () => {
   await assertFails(getDoc(D(root(), 'shops/shopa/products/p1')));
   await assertFails(getDocs(collection(root(), 'shops/shopa/sales')));
-  await assertFails(getDoc(D(root(), 'shops/shopa/productCosts/p1')));
-  await assertFails(getDoc(D(root(), 'shops/shopa/dailyFin/2026-01-01')));
+  await assertFails(getDoc(D(root(), 'shops/shopa/costHistory/h_p1_0')));
   await assertSucceeds(getDoc(D(root(), 'shops/shopa')));
   await assertSucceeds(getDocs(collection(root(), 'shops/shopa/members')));
 });
@@ -162,18 +160,42 @@ test('admins/{uid} and platform/* are not writable from clients', async () => {
 });
 
 // ============================ C. members / accounts ============================
+// manager-side account ops always carry a fresh audit doc (that is what the rules require); each case below
+// breaks exactly ONE property, so a failure is attributable.
 const newCashier = (shop, username, over = {}) => ({ username, displayName: 'موظف', role: 'cashier', active: true,
   authEmail: EM(username, shop), mustChangePassword: true, createdAt: serverTimestamp(), createdBy: 'mgrA', ...over });
-test('manager creates a cashier with the derived login email', async () => {
-  await assertSucceeds(setDoc(D(mgrA(), 'shops/shopa/members/n1'), newCashier('shopa', 'ali')));
+function createMemberBatch(db, shop, id, username, over = {}, o = {}) {
+  const aid = o.aid ?? 'ma_' + id, b = writeBatch(db);
+  if (!o.noAudit) b.set(D(db, `shops/${shop}/audit/${aid}`), auditDoc(o.kind ?? 'member-create', o.target ?? id, o.audit));
+  b.set(D(db, `shops/${shop}/members/${id}`), { ...newCashier(shop, username, over), ...(o.noRef ? {} : { lastAudit: o.lastAudit ?? aid }) });
+  return b;
+}
+function editMemberBatch(db, id, fields, o = {}) {
+  const aid = o.aid ?? 'mu_' + id, b = writeBatch(db);
+  if (!o.noAudit) b.set(D(db, `shops/shopa/audit/${aid}`), auditDoc(o.kind ?? 'member-update', o.target ?? id, o.audit));
+  b.update(D(db, `shops/shopa/members/${id}`), { ...fields, ...(o.noRef ? {} : { lastAudit: o.lastAudit ?? aid }) });
+  return b;
+}
+test('manager creates a cashier with the derived login email AND an audit entry', async () => {
+  await assertSucceeds(createMemberBatch(mgrA(), 'shopa', 'n1', 'ali').commit());
+  eq(await exists('shops/shopa/audit/ma_n1'), true, 'audit written');
+});
+test('ACCOUNT CREATION AUDIT IS ENFORCED: no audit / reused / wrong target / wrong kind / no reference = refused', async () => {
+  await assertFails(setDoc(D(mgrA(), 'shops/shopa/members/a1'), newCashier('shopa', 'aa')));                              // no audit at all
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'a2', 'ab', {}, { noRef: true }).commit());                       // audit but no lastAudit reference
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'a3', 'ac', {}, { target: 'someone-else' }).commit());            // audit about another account
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'a4', 'ad', {}, { kind: 'member-update' }).commit());             // wrong kind
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'a5', 'ae', {}, { noAudit: true, lastAudit: 'ghost' }).commit()); // audit doc missing
+  await assertSucceeds(createMemberBatch(mgrA(), 'shopa', 'a6', 'af', {}, { aid: 'shared' }).commit());
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'a7', 'ag', {}, { aid: 'shared', noAudit: true }).commit());      // audit id already consumed
 });
 test('manager cannot create managers, inactive users, wrong emails, extra fields, or users in another shop', async () => {
-  await assertFails(setDoc(D(mgrA(), 'shops/shopa/members/n2'), newCashier('shopa', 'bb', { role: 'manager' })));
-  await assertFails(setDoc(D(mgrA(), 'shops/shopa/members/n3'), newCashier('shopa', 'cc', { active: false })));
-  await assertFails(setDoc(D(mgrA(), 'shops/shopa/members/n4'), newCashier('shopa', 'dd', { authEmail: 'd@gmail.com' })));
-  await assertFails(setDoc(D(mgrA(), 'shops/shopa/members/n5'), newCashier('shopa', 'ee', { isAdmin: true })));
-  await assertFails(setDoc(D(mgrA(), 'shops/shopa/members/n6'), newCashier('shopa', 'Bad Name')));
-  await assertFails(setDoc(D(mgrA(), 'shops/shopb/members/n7'), newCashier('shopb', 'ff')));
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'n2', 'bb', { role: 'manager' }).commit());
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'n3', 'cc', { active: false }).commit());
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'n4', 'dd', { authEmail: 'd@gmail.com' }).commit());
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'n5', 'ee', { isAdmin: true }).commit());
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'n6', 'Bad Name').commit());
+  await assertFails(createMemberBatch(mgrA(), 'shopb', 'n7', 'ff').commit());
 });
 test('cashier cannot create members or read other members', async () => {
   await assertFails(setDoc(D(cas1(), 'shops/shopa/members/n8'), newCashier('shopa', 'gg')));
@@ -181,20 +203,30 @@ test('cashier cannot create members or read other members', async () => {
   await assertFails(getDocs(collection(cas1(), 'shops/shopa/members')));
   await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/members/casA1')));
 });
-test('manager deactivates a cashier: access is cut immediately; reactivation works', async () => {
-  await assertSucceeds(updateDoc(D(mgrA(), 'shops/shopa/members/casA1'), { active: false }));
+test('manager deactivates a cashier WITH audit: access is cut immediately; reactivation works', async () => {
+  await assertSucceeds(editMemberBatch(mgrA(), 'casA1', { active: false }, { aid: 'x1' }).commit());
   await assertFails(getDocs(collection(cas1(), 'shops/shopa/products')));
-  await assertSucceeds(updateDoc(D(mgrA(), 'shops/shopa/members/casA1'), { active: true }));
+  await assertSucceeds(editMemberBatch(mgrA(), 'casA1', { active: true }, { aid: 'x2' }).commit());
   await assertSucceeds(getDocs(collection(cas1(), 'shops/shopa/products')));
+});
+test('ACCOUNT DISABLE/EDIT AUDIT IS ENFORCED: no audit / reused / wrong target / wrong kind / same reference = refused', async () => {
+  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/members/casA1'), { active: false }));
+  await assertFails(editMemberBatch(mgrA(), 'casA1', { active: false }, { noRef: true }).commit());
+  await assertFails(editMemberBatch(mgrA(), 'casA1', { active: false }, { target: 'casA2' }).commit());
+  await assertFails(editMemberBatch(mgrA(), 'casA1', { active: false }, { kind: 'member-create' }).commit());
+  await assertSucceeds(editMemberBatch(mgrA(), 'casA1', { displayName: 'اسم جديد' }, { aid: 'y1' }).commit());
+  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/members/casA1'), { active: false }));                               // keeps old lastAudit => not fresh
+  await assertFails(editMemberBatch(mgrA(), 'casA1', { active: false }, { aid: 'y1', noAudit: true }).commit());        // audit id consumed
+  eq((await getDoc(D(mgrA(), 'shops/shopa/members/casA1'))).data().active, true, 'still active');
 });
 test('deactivated cashier cannot sell', async () => {
   await assertFails(saleBatch(casOff(), 'sx', 'casOff', 'OFF', [{ ...P1, q: 1 }]).commit());
 });
 test('manager cannot promote a cashier, edit a manager, or edit themselves; nobody deletes members', async () => {
-  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/members/casA1'), { role: 'manager' }));
-  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/members/mgrA'), { active: false }));
-  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/members/mgrA'), { displayName: 'x' }));
-  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/members/casA1'), { authEmail: 'x@y.z' }));
+  await assertFails(editMemberBatch(mgrA(), 'casA1', { role: 'manager' }, { aid: 'z1' }).commit());
+  await assertFails(editMemberBatch(mgrA(), 'mgrA', { active: false }, { aid: 'z2' }).commit());
+  await assertFails(editMemberBatch(mgrA(), 'mgrA', { displayName: 'x' }, { aid: 'z3' }).commit());
+  await assertFails(editMemberBatch(mgrA(), 'casA1', { authEmail: 'x@y.z' }, { aid: 'z4' }).commit());
   await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/members/casA1')));
   await assertFails(deleteDoc(D(root(), 'shops/shopa/members/casA1')));
 });
@@ -223,9 +255,9 @@ test('cashier reads products (prices, qty, codes) of own shop', async () => {
   await assertSucceeds(getDocs(query(collection(cas1(), 'shops/shopa/products'), where('code', '==', '111'))));
 });
 test('CASHIER CANNOT READ COSTS, PROFIT, LEDGER, AUDIT OR RETURNS (any path)', async () => {
-  for (const p of ['productCosts/p1', 'saleCosts/s0', 'dailyFin/2026-01-01', 'stockMoves/x', 'audit/x', 'returns/x', 'saleReturns/x'])
+  for (const p of ['costHistory/h_p1_0', 'saleCosts/s0', 'stockMoves/x', 'audit/x', 'returns/x', 'saleReturns/x'])
     await assertFails(getDoc(D(cas1(), `shops/shopa/${p}`)));
-  for (const c of ['productCosts', 'saleCosts', 'dailyFin', 'stockMoves', 'audit', 'returns', 'saleReturns'])
+  for (const c of ['costHistory', 'saleCosts', 'stockMoves', 'audit', 'returns', 'saleReturns'])
     await assertFails(getDocs(collection(cas1(), `shops/shopa/${c}`)));
 });
 test('the data a cashier CAN read (products, own sales) contains no cost/profit field', async () => {
@@ -234,22 +266,39 @@ test('the data a cashier CAN read (products, own sales) contains no cost/profit 
   const ss = await assertSucceeds(getDocs(query(collection(cas1(), 'shops/shopa/sales'), where('uid', '==', 'casA1'))));
   ss.docs.forEach(d => { if (/cost|profit|margin/i.test(JSON.stringify(d.data()))) throw new Error('leak in sale'); });
 });
+const costEntryDoc = (pid, aid, over = {}) => ({ pid, cost: 3, lastAudit: aid, by: 'MGRA', uid: 'mgrA', t: serverTimestamp(), ...over });
+function costBatch(db, pid, aid, o = {}) {
+  const b = writeBatch(db);
+  if (!o.noAudit) b.set(D(db, `shops/shopa/audit/${aid}`), auditDoc(o.kind ?? 'product-edit', o.target ?? pid, o.audit));
+  b.set(D(db, `shops/shopa/costHistory/${o.id ?? aid + '_' + pid}`), costEntryDoc(pid, aid, o.entry)); return b;
+}
 test('cashier cannot write cost/profit data', async () => {
-  await assertFails(setDoc(D(cas1(), 'shops/shopa/productCosts/p2'), { history: [{ from: Timestamp.now(), cost: 1 }], lastAudit: 'z' }));
-  await assertFails(setDoc(D(cas1(), 'shops/shopa/dailyFin/2026-01-02'), { cost: 1 }));
+  await assertFails(setDoc(D(cas1(), 'shops/shopa/costHistory/z_p2'), costEntryDoc('p2', 'z', { by: 'CAS1', uid: 'casA1' })));
   await assertFails(setDoc(D(cas1(), 'shops/shopa/saleCosts/s1'), { items: { p1: 1 } }));
+  await assertFails(costBatch(cas1(), 'p2', 'zz').commit());
 });
-test('manager changes a cost only together with a fresh audit doc for that product', async () => {
-  await assertSucceeds(getDoc(D(mgrA(), 'shops/shopa/productCosts/p1')));
-  const ok = () => { const db = mgrA(); const b = writeBatch(db); b.set(D(db, 'shops/shopa/audit/c1'), auditDoc('product-edit', 'p2')); b.set(D(db, 'shops/shopa/productCosts/p2'), { history: [{ from: Timestamp.now(), cost: 3 }], lastAudit: 'c1' }); return b; };
-  await assertSucceeds(ok().commit());
-  await assertFails(setDoc(D(mgrA(), 'shops/shopa/productCosts/p2'), { history: [{ from: Timestamp.now(), cost: 3 }], lastAudit: 'nope' }));   // no audit doc
-  await assertFails(setDoc(D(mgrA(), 'shops/shopa/productCosts/p2'), { history: [{ from: Timestamp.now(), cost: 3 }] }));                       // no lastAudit
-  await assertFails(setDoc(D(mgrA(), 'shops/shopa/productCosts/p2'), { history: [{ from: Timestamp.now(), cost: 3 }], lastAudit: 'c1' }));      // audit id already used
-  const dbw = mgrA(); const wrongTarget = writeBatch(dbw); wrongTarget.set(D(dbw, 'shops/shopa/audit/c2'), auditDoc('product-edit', 'p1'));
-  wrongTarget.set(D(dbw, 'shops/shopa/productCosts/p2'), { history: [{ from: Timestamp.now(), cost: 3 }], lastAudit: 'c2' });
-  await assertFails(wrongTarget.commit());
-  await assertFails(setDoc(D(mgrA(), 'shops/shopa/saleCosts/s5'), { items: {} }));      // saleCosts: migration only
+test('COST HISTORY IS APPEND-ONLY: manager adds entries only with a fresh audit; no update, no delete, no rewrite', async () => {
+  await assertSucceeds(getDoc(D(mgrA(), 'shops/shopa/costHistory/h_p1_0')));
+  await assertSucceeds(costBatch(mgrA(), 'p2', 'c1').commit());
+  await assertSucceeds(costBatch(mgrA(), 'p2', 'c1b', { kind: 'stock-adjust' }).commit());
+  await assertFails(setDoc(D(mgrA(), 'shops/shopa/costHistory/nope_p2'), costEntryDoc('p2', 'nope')));
+  await assertFails(costBatch(mgrA(), 'p2', 'c1', { noAudit: true }).commit());
+  await assertFails(costBatch(mgrA(), 'p2', 'c2', { target: 'p1' }).commit());
+  await assertFails(costBatch(mgrA(), 'p2', 'c3', { kind: 'return' }).commit());
+  await assertFails(costBatch(mgrA(), 'p2', 'c4', { id: 'weird-id' }).commit());
+  await assertFails(costBatch(mgrA(), 'p2', 'c5', { entry: { cost: -1 } }).commit());
+  await assertFails(costBatch(mgrA(), 'p2', 'c6', { entry: { cost: '3' } }).commit());
+  await assertFails(costBatch(mgrA(), 'p2', 'c7', { entry: { by: 'SOMEONE' } }).commit());
+  await assertFails(costBatch(mgrA(), 'p2', 'c8', { entry: { t: Timestamp.now() } }).commit());
+  await assertFails(costBatch(mgrA(), 'p2', 'c9', { entry: { extra: 1 } }).commit());
+  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/costHistory/h_p1_0'), { cost: 1 }));
+  await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/costHistory/h_p1_0')));
+  await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/costHistory/c1_p2')));
+  await assertFails(setDoc(D(mgrA(), 'shops/shopa/costHistory/h_p1_0'), costEntryDoc('p1', 'seed', { cost: 1 })));
+  await assertFails(deleteDoc(D(root(), 'shops/shopa/costHistory/h_p1_0')));
+  await assertFails(setDoc(D(mgrA(), 'shops/shopa/saleCosts/s5'), { items: {} }));
+  await assertFails(setDoc(D(mgrA(), 'shops/shopa/productCosts/p2'), { history: [] }));
+  await assertFails(setDoc(D(mgrA(), 'shops/shopa/dailyFin/2026-01-02'), { cost: 5 }));
 });
 test('a product doc can never carry cost/profit fields; creation needs audit (+ opening stock move)', async () => {
   const mk = (id, extra = {}, withMove = true) => { const db = mgrA(); const b = writeBatch(db); const a = 'ca' + id;
@@ -377,12 +426,19 @@ test('sale validation: uid, by, server time, extra fields (cost), empty items, m
   await assertFails(saleBatch(cas1(), 'v8', 'casA1', 'CAS1', [{ ...P1, q: -1 }]).commit());
   await assertFails(saleBatch(cas1(), 'v9', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { items: [{ pid: 'p1', n: 'x', p: 10, q: 1, c: 7 }] }).commit());   // cost smuggled in a line
 });
-test('basket limit: 6 lines are accepted, 7 are refused (access-call / no-loop budget of the free plan)', async () => {
+test('basket limit: sizes 1..6 are accepted (reports the first failing size), 7 is refused', async () => {
   await env.withSecurityRulesDisabled(async (c) => {
-    for (let i = 0; i < 8; i++) await setDoc(D(c.firestore(), `shops/shopa/products/b${i}`), { name: `b${i}`, price: 2, qty: 10, active: true });
+    const adm = c.firestore();
+    for (let i = 0; i < 8; i++) await setDoc(D(adm, `shops/shopa/products/b${i}`), { name: `b${i}`, price: 2, qty: 10, active: true });
   });
   const lines = (n) => Array.from({ length: n }, (_, i) => ({ pid: `b${i}`, n: `b${i}`, p: 2, q: 1 }));
-  await assertSucceeds(saleBatch(cas1(), 'six', 'casA1', 'CAS1', lines(6)).commit());
+  const report = [];
+  for (let n = 1; n <= 6; n++) {
+    try { await assertSucceeds(saleBatch(cas1(), 'bk' + n, 'casA1', 'CAS1', lines(n)).commit()); report.push(`${n}:ok`); }
+    catch (e) { report.push(`${n}:FAIL(${String(e.message).replace(/\s+/g, ' ').slice(0, 200)})`); }
+  }
+  console.log('BASKET REPORT ' + report.join(' | '));
+  if (report.some(x => x.includes('FAIL'))) throw new Error('basket sizes: ' + report.join(' | '));
   await assertFails(saleBatch(cas1(), 'seven', 'casA1', 'CAS1', lines(7)).commit());
 });
 test('CROSS-SHOP: a cashier/manager cannot sell into, or read sales/ledger of, another shop', async () => {
@@ -443,10 +499,10 @@ test('a manager cannot pre-seed sale/return markers on a new product, nor reuse 
   await env.withSecurityRulesDisabled(async (c) => setDoc(D(c.firestore(), 'shops/shopa/audit/del_p2'), auditDoc('product-delete', 'p2')));
   const db = mgrA(); const b = writeBatch(db); b.set(D(db, 'shops/shopa/audit/del_p2'), auditDoc('product-delete', 'p2')); b.delete(D(db, 'shops/shopa/products/p2'));
   await assertFails(b.commit());                                                                             // stale del_ audit
-  await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/productCosts/p1')));                                    // cost delete needs the product-delete audit
 });
 test('ids with a slash are refused (path injection)', async () => {
-  await assertFails(saleBatch(cas1(), 'sl1', 'casA1', 'CAS1', [{ pid: 'p1/x', n: 'x', p: 10, q: 1 }]).commit());
+  await assertFails(setDoc(D(cas1(), 'shops/shopa/sales/sl1'), { t: serverTimestamp(), uid: 'casA1', by: 'CAS1', items: [{ pid: 'p1/x', n: 'x', p: 10, q: 1 }], n: 1, total: 10 }));
+  await assertFails(updateDoc(D(cas1(), 'shops/shopa/products/p1'), { qty: increment(-1), lastSale: 'a/b', lastLine: 0 }));
 });
 
 // ============================ G. returns (manager only) ============================
@@ -494,6 +550,14 @@ test('RETURN limits: cannot exceed the sold quantity (single or cumulative), no 
   await assertFails(returnBatch(mgrA(), 'f7', { ret: { by: 'SOMEONE' } }).commit());                         // forged identity
   eq(await qtyOf('p1'), 5, 'p1 untouched by all refused attempts');
 });
+test('CONCURRENT RETURNS of the same sale line: the cumulative cap holds, only one wins', async () => {
+  const r = await Promise.allSettled([
+    returnBatch(mgrA(), 'cr1', { saleId: 'sP', pid: 'p2', price: 4, q: 2 }).commit(),
+    returnBatch(mgrA(), 'cr2', { saleId: 'sP', pid: 'p2', price: 4, q: 2 }).commit()]);
+  eq(r.filter(x => x.status === 'fulfilled').length, 1, 'winners'); eq(await qtyOf('p2'), 22, 'p2 = 20 + 2 (not 24)');
+  await assertSucceeds(returnBatch(mgrA(), 'cr3', { saleId: 'sP', pid: 'p2', price: 4, q: 1, prev: 2 }).commit());
+  await assertFails(returnBatch(mgrA(), 'cr4', { saleId: 'sP', pid: 'p2', price: 4, q: 1, prev: 3 }).commit());
+});
 test('direct stock increase by the manager without an audit/return trail is refused', async () => {
   await assertFails(updateDoc(D(mgrA(), 'shops/shopa/products/p1'), { qty: increment(10) }));
   await assertFails(updateDoc(D(mgrA(), 'shops/shopa/products/p1'), { qty: increment(10), lastReturn: 'ghost' }));
@@ -509,7 +573,7 @@ test('migration open for shop A only, super admin only; closing it re-locks', as
   await env.withSecurityRulesDisabled(async (c) => setDoc(D(c.firestore(), 'platform/migration'), { enabled: true, shopId: 'shopa' }));
   await assertSucceeds(setDoc(D(root(), 'shops/shopa/sales/L1'), legacySale()));
   await assertSucceeds(setDoc(D(root(), 'shops/shopa/saleCosts/L1'), { items: { p1: 7 } }));
-  await assertSucceeds(setDoc(D(root(), 'shops/shopa/productCosts/p9'), { history: [] }));
+  await assertSucceeds(setDoc(D(root(), 'shops/shopa/costHistory/h_p9_0'), { pid: 'p9', cost: 3, t: Timestamp.now() }));
   await assertSucceeds(setDoc(D(root(), 'shops/shopa/products/p9'), { name: 'قديم', price: 3, qty: 4 }));
   await assertSucceeds(setDoc(D(root(), 'shops/shopa/sales/L1'), legacySale()));                 // idempotent re-run
   await assertFails(setDoc(D(root(), 'shops/shopb/sales/L1'), legacySale()));                    // wrong shop

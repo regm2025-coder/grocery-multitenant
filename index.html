@@ -381,13 +381,12 @@ async function editProduct(p,fields,detail){
   b.update(fs.doc(sp('products/'+p.id)),{...fields,updatedAt:F.serverTimestamp(),lastAudit:a});
   await b.commit();
 }
+const costEntry=(a,pid,cost)=>({pid,cost,lastAudit:a,by:me.displayName,uid,t:F.serverTimestamp()});
 async function setCost(p,c){
-  const old=costNow(p.id);const h=((costs[p.id]&&costs[p.id].history)||[]).slice(-499);
-  if(h.length&&old===c)return;
-  h.push({from:F.Timestamp.now(),cost:c});
+  const old=costNow(p.id);if((costs[p.id]&&costs[p.id].history.length)&&old===c)return;
   const a=newAuditId(),b=fs.batch();
   b.set(fs.doc(sp('audit/'+a)),auditDoc('product-edit',p.id,{field:'cost',from:old,to:c}));
-  b.set(fs.doc(sp('productCosts/'+p.id)),{history:h,lastAudit:a});
+  b.set(fs.doc(sp('costHistory/'+a+'_'+p.id)),costEntry(a,p.id,c));   // سجل إضافة فقط: لا تعديل ولا حذف
   await b.commit();
 }
 const REASONS={'1':'restock','2':'damage','3':'correction','4':'adjust'};
@@ -420,7 +419,7 @@ function drawInv(){
     tr.querySelector('.del').onclick=()=>{if(confirm('حذف «'+p.name+'»؟ مبيعاتك السابقة تبقى في التقارير.')){
       delete cart[p.id];const b=fs.batch();
       b.set(fs.doc(sp('audit/del_'+p.id)),auditDoc('product-delete',p.id,{name:p.name,qty:stockOf(p),price:p.price}));
-      b.delete(fs.doc(sp('products/'+p.id)));b.delete(fs.doc(sp('productCosts/'+p.id)));
+      b.delete(fs.doc(sp('products/'+p.id)));      // سجل التكلفة يبقى (إضافة فقط)
       b.commit().catch(fail)}};
     $('ib').appendChild(tr);
   });
@@ -436,13 +435,13 @@ $('padd').onclick=async()=>{
       b.set(fs.doc(sp('audit/'+a)),auditDoc('stock-adjust',ex.id,{restock:q,price:p,cost:c}));
       if(q>0)b.set(fs.doc(sp('stockMoves/'+a+'_'+ex.id)),moveDoc(ex.id,ex.name,q,'restock',a));
       b.update(fs.doc(sp('products/'+ex.id)),{price:p,qty:F.increment(q),...(code?{code}:{}),updatedAt:F.serverTimestamp(),lastAudit:a});
-      const h=((costs[ex.id]&&costs[ex.id].history)||[]).slice(-499);if(!h.length||h[h.length-1].cost!==c){h.push({from:F.Timestamp.now(),cost:c});b.set(fs.doc(sp('productCosts/'+ex.id)),{history:h,lastAudit:a})}
+      if(!(costs[ex.id]&&costs[ex.id].history.length)||costNow(ex.id)!==c)b.set(fs.doc(sp('costHistory/'+a+'_'+ex.id)),costEntry(a,ex.id,c));
       await b.commit();toast('الصنف موجود: زاد العدد وتحدّثت الأسعار');
     }else{
       const ref=fs.collection(sp('products')).doc();
       b.set(fs.doc(sp('audit/'+a)),auditDoc('product-create',ref.id,{name:n,price:p,cost:c,qty:q}));
       b.set(ref,{name:n,code,price:p,qty:q,active:true,updatedAt:F.serverTimestamp(),lastAudit:a});
-      b.set(fs.doc(sp('productCosts/'+ref.id)),{history:[{from:F.Timestamp.now(),cost:c}],lastAudit:a});
+      b.set(fs.doc(sp('costHistory/'+a+'_'+ref.id)),costEntry(a,ref.id,c));
       if(q>0)b.set(fs.doc(sp('stockMoves/'+a+'_'+ref.id)),moveDoc(ref.id,n,q,'initial',a));
       await b.commit();
     }
@@ -596,11 +595,20 @@ $('aadd').onclick=async()=>{
   $('aadd').disabled=true;
   try{
     const id=await makeAuthUser(authEmail(un,shop),pw);
-    await fs.doc(sp('members/'+id)).set(memberDoc(shop,un,nm,'cashier'));
+    const a=newAuditId(),b=fs.batch();
+    b.set(fs.doc(sp('audit/'+a)),auditDoc('member-create',id,{username:un,displayName:nm,role:'cashier'}));
+    b.set(fs.doc(sp('members/'+id)),{...memberDoc(shop,un,nm,'cashier'),lastAudit:a});
+    await b.commit();
     ['anm','aun','apw'].forEach(i=>$(i).value='');toast('تم إنشاء الحساب ✓');loadAcc();
   }catch(e){toast(e&&e.code==='auth/weak-password'?'كلمة المرور ضعيفة':e&&e.code==='auth/operation-not-allowed'?'فعّل Email/Password في Firebase':'تعذر إنشاء الحساب (قد يكون الاسم مستخدمًا)')}
   finally{$('aadd').disabled=false}
 };
+async function memberEdit(m,fields,detail){   // كل تعديل حساب = وثيقة تدقيق + التعديل في دفعة واحدة (مفروض بالقواعد)
+  const a=newAuditId(),b=fs.batch();
+  b.set(fs.doc(sp('audit/'+a)),auditDoc('member-update',m.id,detail));
+  b.update(fs.doc(sp('members/'+m.id)),{...fields,lastAudit:a});
+  await b.commit();
+}
 async function loadAcc(){
   try{
     const q=await fs.collection(sp('members')).get();const box=$('alist');box.innerHTML='';
@@ -612,9 +620,9 @@ async function loadAcc(){
       d.querySelector('small').textContent=m.username;
       if(m.role==='cashier'){
         const b=document.createElement('button');b.className='ghost';b.textContent=m.active?'تعطيل':'إعادة تفعيل';
-        b.onclick=()=>fs.doc(sp('members/'+m.id)).update({active:!m.active}).then(loadAcc).catch(fail);
+        b.onclick=()=>memberEdit(m,{active:!m.active},{active:[m.active,!m.active]}).then(loadAcc).catch(fail);
         const r=document.createElement('button');r.className='ghost';r.style.marginInlineStart='6px';r.textContent='تغيير الاسم';
-        r.onclick=()=>{const v=prompt('الاسم الظاهر',m.displayName);if(v&&v.trim())fs.doc(sp('members/'+m.id)).update({displayName:v.trim()}).then(loadAcc).catch(fail)};
+        r.onclick=()=>{const v=prompt('الاسم الظاهر',m.displayName);if(v&&v.trim())memberEdit(m,{displayName:v.trim()},{displayName:[m.displayName,v.trim()]}).then(loadAcc).catch(fail)};
         d.lastChild.append(b,r);
       }
       box.appendChild(d);
@@ -736,7 +744,7 @@ async function enter(u){
   buildTabs();
   if(role!=='root'){
     unsubs.push(fs.collection(sp('products')).onSnapshot(s=>{prods=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>ms(a.updatedAt)-ms(b.updatedAt));refresh()},fail));
-    if(role==='manager')unsubs.push(fs.collection(sp('productCosts')).onSnapshot(s=>{costs={};s.docs.forEach(d=>costs[d.id]=d.data());refresh()},fail));
+    if(role==='manager')unsubs.push(fs.collection(sp('costHistory')).onSnapshot(s=>{costs={};s.docs.map(d=>d.data()).sort((a,b)=>ms(a.t)-ms(b.t)).forEach(x=>{(costs[x.pid]=costs[x.pid]||{history:[]}).history.push({from:x.t,cost:x.cost})});refresh()},fail));
   }
   tab(TABS[role][0][0]);drawPend();flush();
 }

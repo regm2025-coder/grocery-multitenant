@@ -1,6 +1,6 @@
 /* Pure transform: legacy data  ->  multi-shop documents.  No I/O, no Firebase.
  * Legacy:  products[{id,name,code,cost,price,base,since}]  +  days{ 'YYYY-MM-DD_uid': [ {t,by,items:[{pid,n,p,c,q}],total} ] }
- * Output:  products / productCosts / sales / saleCosts  ready to be written to shops/{shop}/...
+ * Output:  products / costHistory / sales / saleCosts  ready to be written to shops/{shop}/...
  * Stock rule (same as the legacy app's stockMap): qty = base - sum(sold since product.since), never below 0.
  */
 (function (root) {

@@ -77,7 +77,7 @@ $('go').onclick=async()=>{
   try{
     const ops=[];
     plan.products.forEach(p=>{ops.push([db.doc(`shops/${shop}/products/${p.id}`),{...p.doc,updatedAt:TS.now()}]);
-      ops.push([db.doc(`shops/${shop}/productCosts/${p.id}`),{history:p.costDoc.history.map(h=>({from:TS.fromMillis(h.from),cost:h.cost}))}])});
+      p.costDoc.history.forEach((h,i)=>ops.push([db.doc(`shops/${shop}/costHistory/h_${p.id}_${i}`),{pid:p.id,cost:h.cost,t:TS.fromMillis(h.from)}]))})
     plan.sales.forEach(s=>{ops.push([db.doc(`shops/${shop}/sales/${s.id}`),{...s.doc,t:TS.fromMillis(s.doc.t)}]);
       ops.push([db.doc(`shops/${shop}/saleCosts/${s.id}`),s.costs])});
     log('عدد الكتابات: '+ops.length+' (دفعات من 400)');

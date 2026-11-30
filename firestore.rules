@@ -57,7 +57,7 @@ service cloud.firestore {
 
     function validNewMember(s, role) {
       let d = request.resource.data;
-      return onlyKeys(['username','displayName','role','active','authEmail','mustChangePassword','createdAt','createdBy'])
+      return onlyKeys(['username','displayName','role','active','authEmail','mustChangePassword','createdAt','createdBy','lastAudit'])
         && hasKeys(['username','displayName','role','active','authEmail','mustChangePassword','createdAt','createdBy'])
         && d.username is string && d.username.matches('^[a-z0-9][a-z0-9._-]{1,30}$')
         && validText(d.displayName, 60)
@@ -69,13 +69,26 @@ service cloud.firestore {
         && d.createdBy == request.auth.uid;
     }
 
+    // Every manager action on an account needs a fresh audit doc about that account (enforced here, not in the UI).
+    function memberAudit(s, m, kind) {
+      let d = request.resource.data;
+      return 'lastAudit' in d && safeId(d.lastAudit)
+        && !exists(auditPath(s, d.lastAudit))
+        && existsAfter(auditPath(s, d.lastAudit))
+        && getAfter(auditPath(s, d.lastAudit)).data.uid == request.auth.uid
+        && getAfter(auditPath(s, d.lastAudit)).data.target == m
+        && getAfter(auditPath(s, d.lastAudit)).data.kind == kind;
+    }
+
     // A manager may only touch cashier accounts, and only these fields.
-    function managerEditsCashier() {
+    function managerEditsCashier(s, m) {
       let d = request.resource.data;
       let b = resource.data;
       return b.role == 'cashier' && d.role == 'cashier'
-        && d.diff(b).affectedKeys().hasOnly(['active','displayName','mustChangePassword'])
-        && d.active is bool && validText(d.displayName, 60) && d.mustChangePassword is bool;
+        && d.diff(b).affectedKeys().hasOnly(['active','displayName','mustChangePassword','lastAudit'])
+        && d.active is bool && validText(d.displayName, 60) && d.mustChangePassword is bool
+        && d.lastAudit != b.get('lastAudit', '')
+        && memberAudit(s, m, 'member-update');
     }
     function superAdminEditsMember() {
       let d = request.resource.data;
@@ -300,17 +313,20 @@ service cloud.firestore {
         && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s);
     }
 
-    // Manager-only cost history: { history: [ {from: <timestamp>, cost: <number>} ... ], lastAudit }.
-    // Every cost change needs a fresh audit doc for this product.
-    function validCosts(s, p) {
+    // Manager-only cost HISTORY: append-only entries (never updated, never deleted - even when the product is
+    // deleted, so past profit stays computable). Each entry needs a fresh audit doc for that product.
+    function validCostEntry(s, h) {
       let d = request.resource.data;
       let au = getAfter(auditPath(s, d.lastAudit)).data;
-      return onlyKeys(['history','lastAudit']) && hasKeys(['history','lastAudit'])
-        && d.history is list && d.history.size() >= 1 && d.history.size() <= 500
-        && d.lastAudit is string
+      return onlyKeys(['pid','cost','lastAudit','by','uid','t'])
+        && hasKeys(['pid','cost','lastAudit','by','uid','t'])
+        && safeId(d.pid) && safeId(d.lastAudit)
+        && d.cost is number && d.cost >= 0 && d.cost < 1000000
+        && h == d.lastAudit + '_' + d.pid
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
         && !exists(auditPath(s, d.lastAudit))
         && existsAfter(auditPath(s, d.lastAudit))
-        && au.uid == request.auth.uid && au.target == p
+        && au.uid == request.auth.uid && au.target == d.pid
         && au.kind in ['product-create', 'product-edit', 'stock-adjust'];
     }
 
@@ -354,9 +370,9 @@ service cloud.firestore {
         allow get: if isSuperAdmin() || (signedIn() && request.auth.uid == m) || isManager(s);
         allow list: if isSuperAdmin() || isManager(s);
         allow create: if (isSuperAdmin() && validNewMember(s, 'manager'))
-                      || (isManager(s)   && validNewMember(s, 'cashier'));
+                      || (isManager(s)   && validNewMember(s, 'cashier') && memberAudit(s, m, 'member-create'));
         allow update: if (isSuperAdmin() && superAdminEditsMember())
-                      || (isManager(s)   && managerEditsCashier())
+                      || (isManager(s)   && managerEditsCashier(s, m))
                       || selfClearsMustChange(m);
         allow delete: if false;   // deactivate instead (active=false)
       }
@@ -372,13 +388,12 @@ service cloud.firestore {
       }
 
       // ---------- manager-only financial data ----------
-      match /productCosts/{p} {
+      match /costHistory/{h} {
         allow read: if isManager(s);
-        allow delete: if isManager(s) && managerProductDelete(s, p);
-        allow create, update: if isManager(s) && validCosts(s, p);
+        allow create: if isManager(s) && validCostEntry(s, h);
+        allow update, delete: if false;
       }
       match /saleCosts/{id}  { allow read: if isManager(s); allow write: if false; }
-      match /dailyFin/{id}   { allow read, write: if isManager(s); }
       // ---------- sales (immutable; total verified; cashier sees only their own) ----------
       match /sales/{id} {
         allow get, list: if isManager(s)
@@ -412,7 +427,7 @@ service cloud.firestore {
 
     // One-time migration writes (super admin only, only while platform/migration is open for that shop).
     match /shops/{s}/{coll}/{id} {
-      allow create, update: if coll in ['products','productCosts','sales','saleCosts','dailyFin']
+      allow create, update: if coll in ['products','costHistory','sales','saleCosts']
                             && migrationOpen(s);
     }
 

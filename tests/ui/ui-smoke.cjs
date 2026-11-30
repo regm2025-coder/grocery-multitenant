@@ -14,7 +14,7 @@ const seed = () => {
     ['shops/shopa/products/p1', { name: 'رز', code: '111', price: 10, qty: 5, active: true }],
     ['shops/shopa/products/p2', { name: 'سكر', code: '222', price: 4, qty: 1, active: true }],
     ...[0, 1, 2, 3, 4, 5, 6, 7].map(i => ['shops/shopa/products/m' + i, { name: 'م' + i, price: 2, qty: 9, active: true }]),
-    ['shops/shopa/productCosts/p1', { history: [{ from: { ms: 0 }, cost: 7 }] }],
+    ['shops/shopa/costHistory/h_p1_0', { pid: 'p1', cost: 7, t: { ms: 0 } }],
     ['shops/shopb/products/pb', { name: 'شاي-ب', code: '9', price: 8, qty: 9, active: true }],
   ]);
   const users = { [E('owner', 'admin')]: { uid: 'root', pass: 'rootpass1' }, [E('mgra', 'shopa')]: { uid: 'mgrA', pass: 'mgrpass12' },
@@ -56,7 +56,7 @@ const seed = () => {
   const sid = sales[0][0].split('/').pop();
   ok(st.docs['shops/shopa/products/p1'].qty === 4 && st.docs['shops/shopa/products/p1'].lastSale === sid && st.docs['shops/shopa/products/p1'].lastLine === 0, 'stock decremented 5->4 with lastSale/lastLine (rule contract)');
   const mv = st.docs['shops/shopa/stockMoves/' + sid + '_p1']; ok(mv && mv.delta === -1 && mv.reason === 'sale' && mv.ref === sid && mv.by === 'CAS1' && mv.line === 0, 'stock movement written: delta -1, reason sale, user, line');
-  ok(st.reads.filter(r => r.as === E('cas1', 'shopa')).every(r => !/productCosts|saleCosts|dailyFin|stockMoves|audit|returns|saleReturns/.test(r.p) && (!/members/.test(r.p) || r.p.endsWith('/members/casA1'))), 'cashier UI never read cost/financial paths, nor any member doc except its own');
+  ok(st.reads.filter(r => r.as === E('cas1', 'shopa')).every(r => !/costHistory|saleCosts|stockMoves|audit|returns|saleReturns/.test(r.p) && (!/members/.test(r.p) || r.p.endsWith('/members/casA1'))), 'cashier UI never read cost/financial paths, nor any member doc except its own');
   ok(st.reads.every(r => !/shopb/.test(r.p)), 'no read touched another shop');
   // oversell: product p2 has qty 1 -> second unit refused in UI
   await p.click('.prod >> text=سكر'); await p.click('.prod >> text=سكر'); ok((await p.$eval('#toast', e => e.textContent)).includes('المخزون'), 'UI refuses more than available stock');
@@ -117,6 +117,9 @@ const seed = () => {
   const row = p.locator('#ib tr', { hasText: 'سكر' }); await row.locator('input').nth(2).fill('5'); await row.locator('input').nth(2).dispatchEvent('change'); await p.waitForTimeout(400);
   st = await store(p); const au = Object.entries(st.docs).filter(([k]) => k.startsWith('shops/shopa/audit/')).map(([, v]) => v);
   ok(st.docs['shops/shopa/products/p2'].price === 5 && au.some(a => a.kind === 'product-edit' && a.target === 'p2' && a.detail.field === 'price' && a.detail.from === 4 && a.detail.to === 5), 'price edit wrote an audit entry (from 4 to 5)');
+  await row.locator('input').nth(1).fill('2.5'); await row.locator('input').nth(1).dispatchEvent('change'); await p.waitForTimeout(400);
+  st = await store(p); const ce = Object.values(st.docs).filter(v => v.pid === 'p2' && typeof v.cost === 'number');
+  ok(ce.length === 1 && ce[0].cost === 2.5 && Object.keys(st.docs).filter(k => k.startsWith('shops/shopa/costHistory/')).length >= 2, 'cost change appended a costHistory entry (history never rewritten)');
   await row.locator('input').nth(3).fill('11'); await row.locator('input').nth(3).dispatchEvent('change'); await p.waitForTimeout(500);
   st = await store(p); const adj = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/shopa/stockMoves/') && v.pid === 'p2' && v.reason === 'correction');
   ok(st.docs['shops/shopa/products/p2'].qty === 11 && adj && adj[1].delta === 11 - 1 && adj[1].by === 'MGRA', 'manual stock change: qty 11, movement delta +10 with reason and user');
@@ -125,18 +128,19 @@ const seed = () => {
   ok((await p.locator('#lmv tr').count()) >= 3 && (await p.locator('#lau tr').count()) >= 3, 'log tab lists movements and audit entries');
   await p.click('#tabsbar button >> text=الحسابات'); await p.fill('#anm', 'علي'); await p.fill('#aun', 'ali'); await p.fill('#apw', 'Temp12345'); await p.click('#aadd'); await p.waitForTimeout(400);
   st = await store(p); const mem = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/shopa/members/') && v.username === 'ali');
+  ok(mem && st.docs['shops/shopa/audit/' + mem[1].lastAudit] && st.docs['shops/shopa/audit/' + mem[1].lastAudit].kind === 'member-create', 'account creation wrote its audit entry');
   ok(mem && mem[1].role === 'cashier' && mem[1].authEmail === E('ali', 'shopa') && mem[1].mustChangePassword === true && mem[1].active === true, 'cashier member doc created (role/authEmail/mustChange/active)');
   ok(st.users.includes(E('ali', 'shopa')), 'Auth user created via secondary app; manager stays signed in: ' + (await p.textContent('#st')));
   ok(!JSON.stringify(st.docs).includes('Temp12345'), 'temporary password is never stored in Firestore');
   // disable cashier
   await p.click('#alist .inv-card:has-text("ali") >> text=تعطيل'); await p.waitForTimeout(300);
-  ok((await store(p)).docs[mem[0]].active === false, 'manager can disable a cashier');
+  st = await store(p); ok(st.docs[mem[0]].active === false && st.docs['shops/shopa/audit/' + st.docs[mem[0]].lastAudit].kind === 'member-update', 'manager can disable a cashier, with an audit entry');
   // add a product with cost => cost goes to productCosts, never into the product doc
   await p.click('#tabsbar button >> text=المخزون'); await p.fill('#pn', 'زيت'); await p.fill('#pc', '12'); await p.fill('#pp', '15'); await p.fill('#pq', '6'); await p.click('#padd'); await p.waitForTimeout(400);
   st = await store(p); const np = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/shopa/products/') && v.name === 'زيت');
   ok(np && !('cost' in np[1]) && np[1].qty === 6 && np[1].price === 15 && np[1].lastAudit, 'new product doc has no cost field and points at its audit entry');
   ok(st.docs['shops/shopa/stockMoves/' + np[1].lastAudit + '_' + np[0].split('/').pop()].reason === 'initial' && st.docs['shops/shopa/audit/' + np[1].lastAudit].kind === 'product-create', 'new product: opening-stock movement + product-create audit');
-  ok(st.docs['shops/shopa/productCosts/' + np[0].split('/').pop()].history[0].cost === 12, 'cost stored in productCosts (manager-only path)');
+  const ch = st.docs['shops/shopa/costHistory/' + np[1].lastAudit + '_' + np[0].split('/').pop()]; ok(ch && ch.cost === 12 && ch.lastAudit === np[1].lastAudit && ch.by === 'MGRA', 'cost stored as an append-only costHistory entry linked to its audit (manager-only path)');
   ok(p.errs.length === 0, 'no JS errors (manager): ' + p.errs.join('|'));
 
   // 4) forced password change on first login
@@ -155,7 +159,7 @@ const seed = () => {
   await p.fill('#sc', 'baqala-noor'); await p.fill('#sn', 'بقالة النور'); await p.fill('#smn', 'أبو خالد'); await p.fill('#smp', 'Mgr12345pw'); await p.click('#sadd'); await p.waitForTimeout(500);
   st = await store(p); ok(st.docs['shops/baqala-noor'] && st.docs['shops/baqala-noor'].active === true, 'shop doc created'); const nm = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/baqala-noor/members/'));
   ok(nm && nm[1].role === 'manager' && nm[1].authEmail === E('manager', 'baqala-noor'), 'first manager member created with derived email');
-  ok(st.reads.filter(r => r.as === E('owner', 'admin')).every(r => !/\/(products|sales|productCosts|saleCosts)/.test(r.p)), 'super admin UI never read any shop business data');
+  ok(st.reads.filter(r => r.as === E('owner', 'admin')).every(r => !/\/(products|sales|costHistory|saleCosts)/.test(r.p)), 'super admin UI never read any shop business data');
   await p.fill('#sc', 'admin'); await p.fill('#sn', 'x'); await p.fill('#smn', 'x'); await p.fill('#smp', 'Mgr12345pw'); await p.click('#sadd'); ok(!(await store(p)).docs['shops/admin'], 'reserved code "admin" refused');
   ok(p.errs.length === 0, 'no JS errors (super admin): ' + p.errs.join('|'));
 
