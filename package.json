@@ -1,0 +1,15 @@
+{
+  "name": "grocery-multitenant",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Secure multi-tenant grocery POS foundation",
+  "scripts": {
+    "test:rules": "firebase emulators:exec --only firestore \"node --test tests/rules.test.js\"",
+    "test": "npm run test:rules"
+  },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "^4.0.1",
+    "firebase": "^11.0.0",
+    "firebase-tools": "^13.29.2"
+  }
+}
