@@ -18,6 +18,11 @@ service cloud.firestore {
     function movePath(s, id)  { return /databases/$(database)/documents/shops/$(s)/stockMoves/$(id); }
     function auditPath(s, id) { return /databases/$(database)/documents/shops/$(s)/audit/$(id); }
     function returnPath(s, id){ return /databases/$(database)/documents/shops/$(s)/returns/$(id); }
+    function permPath(s, id)  { return /databases/$(database)/documents/shops/$(s)/perms/$(id); }
+    function customerPath(s, id) { return /databases/$(database)/documents/shops/$(s)/customers/$(id); }
+    function accountPath(s, id)  { return /databases/$(database)/documents/shops/$(s)/customerAccounts/$(id); }
+    function ledgerPath(s, id)   { return /databases/$(database)/documents/shops/$(s)/ledger/$(id); }
+    function paymentPath(s, id)  { return /databases/$(database)/documents/shops/$(s)/payments/$(id); }
     function srPath(s, id)    { return /databases/$(database)/documents/shops/$(s)/saleReturns/$(id); }
 
     // ---------- identity helpers ----------
@@ -42,6 +47,16 @@ service cloud.firestore {
     function isManager(s) {
       return isActiveMember(s) && get(memberPath(s, request.auth.uid)).data.role == 'manager';
     }
+
+    // ---- per-cashier permissions: shops/{s}/perms/{uid} (8 booleans). Managers have every permission.
+    // A missing perms doc => get() errors => denied (least privilege).
+    function permNames() {
+      return ['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount'];
+    }
+    function can(s, k) {
+      return isManager(s) || get(permPath(s, request.auth.uid)).data[k] == true;
+    }
+
     function myName(s) { return get(memberPath(s, request.auth.uid)).data.displayName; }
 
     // ---------- generic validators ----------
@@ -103,6 +118,120 @@ service cloud.firestore {
         && request.resource.data.mustChangePassword == false;
     }
 
+    // ====================== permissions, customers, credit sales, payments ======================
+    // Permission doc: 8 booleans + lastAudit. Created only together with the cashier (least-privilege defaults:
+    // only 'cash' on). Changed only by a manager, ONE permission per request, together with a fresh audit doc that
+    // records cashier, permission, old and new value (checked against the real before/after values).
+    function permsDefault() {
+      let d = request.resource.data;
+      return onlyKeys(['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount','lastAudit'])
+        && hasKeys(['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount'])
+        && d.cash == true && d.credit == false && d.customersEdit == false && d.customersView == false
+        && d.payments == false && d.profits == false && d.reports == false && d.closeAccount == false;
+    }
+    function validPermChange(s, p) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let au = getAfter(auditPath(s, d.lastAudit)).data;
+      let k = au.detail.perm;
+      return 'lastAudit' in d && safeId(d.lastAudit) && d.lastAudit != b.get('lastAudit', '')
+        && !exists(auditPath(s, d.lastAudit))
+        && existsAfter(auditPath(s, d.lastAudit))
+        && au.kind == 'perm-change' && au.target == p && au.uid == request.auth.uid
+        && k in permNames()
+        && d.diff(b).affectedKeys().hasOnly([k, 'lastAudit'])
+        && d[k] is bool && d[k] != b[k]
+        && au.detail.from == b[k] && au.detail.to == d[k]
+        && get(memberPath(s, p)).data.role == 'cashier';
+    }
+
+    // Customers: name/phone/note (customersEdit), credit switch (manager only), closing (closeAccount, balance must be 0).
+    function validCustomerBody() {
+      let d = request.resource.data;
+      return validText(d.name, 100)
+        && (!('phone' in d) || (d.phone is string && d.phone.size() <= 30))
+        && (!('note' in d)  || (d.note is string && d.note.size() <= 200))
+        && d.creditEnabled is bool && d.closed is bool
+        && d.updatedAt == request.time;
+    }
+    function customerCreate(s, c) {
+      let d = request.resource.data;
+      return onlyKeys(['name','phone','note','creditEnabled','closed','updatedAt','createdAt'])
+        && hasKeys(['name','creditEnabled','closed','updatedAt','createdAt'])
+        && validCustomerBody() && d.createdAt == request.time && d.closed == false
+        && (isManager(s) || (can(s, 'customersEdit') && d.creditEnabled == false))
+        && existsAfter(accountPath(s, c)) && getAfter(accountPath(s, c)).data.balance == 0;
+    }
+    function customerUpdate(s, c) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let ch = d.diff(b).affectedKeys();
+      return validCustomerBody() && d.createdAt == b.createdAt
+        && ((ch.hasOnly(['name','phone','note','updatedAt']) && can(s, 'customersEdit'))
+            || (isManager(s) && ch.hasOnly(['creditEnabled','updatedAt']))
+            || (d.closed == true && b.closed == false && ch.hasOnly(['closed','updatedAt']) && can(s, 'closeAccount')
+                && get(accountPath(s, c)).data.balance == 0)
+            || (isManager(s) && d.closed == false && b.closed == true && ch.hasOnly(['closed','updatedAt'])));
+    }
+    function customerReadable(s) {
+      return isManager(s) || can(s, 'customersView') || can(s, 'customersEdit') || can(s, 'credit') || can(s, 'payments');
+    }
+
+    // The debt balance changes ONLY together with a ledger entry created in the same batch (see validLedger).
+    function accountCreate(s, c) {
+      let d = request.resource.data;
+      return onlyKeys(['balance']) && hasKeys(['balance']) && d.balance == 0
+        && (isManager(s) || can(s, 'customersEdit'))
+        && !exists(customerPath(s, c)) && existsAfter(customerPath(s, c));
+    }
+    function accountUpdate(s, c) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let e = getAfter(ledgerPath(s, d.lastEntry)).data;
+      return d.diff(b).affectedKeys().hasOnly(['balance','lastEntry'])
+        && d.balance is number && d.balance >= 0
+        && 'lastEntry' in d && safeId(d.lastEntry) && d.lastEntry != b.get('lastEntry', '')
+        && !exists(ledgerPath(s, d.lastEntry))
+        && existsAfter(ledgerPath(s, d.lastEntry))
+        && e.cid == c
+        && math.abs((d.balance - b.balance) - (e.type == 'credit' ? e.amount : -e.amount)) < 0.005;
+    }
+    // Immutable ledger. credit = created with a credit sale (its total); payment = created with a payment doc.
+    function validLedger(s, id) {
+      let d = request.resource.data;
+      return onlyKeys(['cid','type','amount','ref','by','uid','t'])
+        && hasKeys(['cid','type','amount','ref','by','uid','t'])
+        && safeId(d.cid) && safeId(d.ref)
+        && d.amount is number && d.amount > 0
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && existsAfter(accountPath(s, d.cid))
+        && getAfter(accountPath(s, d.cid)).data.lastEntry == id
+        && ((d.type == 'credit' && id == 'c_' + d.ref && can(s, 'credit')
+              && existsAfter(salePath(s, d.ref))
+              && getAfter(salePath(s, d.ref)).data.pay == 'credit'
+              && getAfter(salePath(s, d.ref)).data.cid == d.cid
+              && getAfter(salePath(s, d.ref)).data.uid == request.auth.uid
+              && math.abs(getAfter(salePath(s, d.ref)).data.total - d.amount) < 0.005
+              && get(customerPath(s, d.cid)).data.creditEnabled == true
+              && get(customerPath(s, d.cid)).data.closed == false)
+            || (d.type == 'payment' && id == 'p_' + d.ref && can(s, 'payments')
+              && existsAfter(paymentPath(s, d.ref))
+              && getAfter(paymentPath(s, d.ref)).data.cid == d.cid
+              && getAfter(paymentPath(s, d.ref)).data.uid == request.auth.uid
+              && getAfter(paymentPath(s, d.ref)).data.amount == d.amount));
+    }
+    function validPayment(s, id) {
+      let d = request.resource.data;
+      return onlyKeys(['cid','amount','note','by','uid','t'])
+        && hasKeys(['cid','amount','by','uid','t'])
+        && safeId(d.cid) && d.amount is number && d.amount > 0 && d.amount < 100000000
+        && (!('note' in d) || (d.note is string && d.note.size() <= 200))
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && can(s, 'payments')
+        && existsAfter(ledgerPath(s, 'p_' + id))
+        && getAfter(ledgerPath(s, 'p_' + id)).data.cid == d.cid;
+    }
+
     // ====================== products / sales / stock / returns / audit ======================
     // LIMITS OF RULES-ONLY ENFORCEMENT (free plan, no Cloud Functions):
     //  * rules have no loops, so an invoice is capped at 6 lines (slots 0..5 are checked explicitly);
@@ -148,8 +277,10 @@ service cloud.firestore {
     function validSale(s, sid) {
       let d = request.resource.data;
       let it = d.items;
-      return onlyKeys(['t','uid','by','items','n','total'])
-        && hasKeys(['t','uid','by','items','n','total'])
+      return onlyKeys(['t','uid','by','items','n','total','pay','cid'])
+        && hasKeys(['t','uid','by','items','n','total','pay'])
+        && ((d.pay == 'cash' && !('cid' in d) && can(s, 'cash'))
+            || (d.pay == 'credit' && safeId(d.cid) && can(s, 'credit') && existsAfter(ledgerPath(s, 'c_' + sid))))
         && d.t == request.time
         && d.uid == request.auth.uid
         && d.by == myName(s)
@@ -305,7 +436,7 @@ service cloud.firestore {
       let d = request.resource.data;
       return onlyKeys(['kind','target','detail','by','uid','t'])
         && hasKeys(['kind','target','detail','by','uid','t'])
-        && d.kind in ['product-create','product-edit','product-delete','stock-adjust','return','member-create','member-update']
+        && d.kind in ['product-create','product-edit','product-delete','stock-adjust','return','member-create','member-update','perm-change']
         && d.target is string && d.target.size() > 0
         && d.detail is map && d.detail.size() <= 20
         && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s);
@@ -368,7 +499,8 @@ service cloud.firestore {
         allow get: if isSuperAdmin() || (signedIn() && request.auth.uid == m) || isManager(s);
         allow list: if isSuperAdmin() || isManager(s);
         allow create: if (isSuperAdmin() && validNewMember(s, 'manager'))
-                      || (isManager(s)   && validNewMember(s, 'cashier') && memberAudit(s, m, 'member-create'));
+                      || (isManager(s)   && validNewMember(s, 'cashier') && memberAudit(s, m, 'member-create')
+                          && existsAfter(permPath(s, m)));
         allow update: if (isSuperAdmin() && superAdminEditsMember())
                       || (isManager(s)   && managerEditsCashier(s, m))
                       || selfClearsMustChange(m);
@@ -387,15 +519,50 @@ service cloud.firestore {
 
       // ---------- manager-only financial data ----------
       match /costHistory/{h} {
-        allow read: if isManager(s);
+        allow read: if isActiveMember(s) && can(s, 'profits');
         allow create: if isManager(s) && validCostEntry(s, h);
         allow update, delete: if false;
       }
-      match /saleCosts/{id}  { allow read: if isManager(s); allow write: if false; }
+      match /saleCosts/{id}  { allow read: if isActiveMember(s) && can(s, 'profits'); allow write: if false; }
+      // ---------- per-cashier permissions ----------
+      match /perms/{p} {
+        allow get: if isManager(s) || (hasMembershipDoc(s) && request.auth.uid == p);
+        allow list: if isManager(s);
+        allow create: if isManager(s) && permsDefault()
+                      && existsAfter(memberPath(s, p)) && getAfter(memberPath(s, p)).data.role == 'cashier'
+                      && !exists(permPath(s, p));
+        allow update: if isManager(s) && validPermChange(s, p);
+        allow delete: if false;
+      }
+
+      // ---------- customers, debts, payments (all gated by perms) ----------
+      match /customers/{c} {
+        allow read: if isActiveMember(s) && customerReadable(s);
+        allow create: if isActiveMember(s) && customerCreate(s, c);
+        allow update: if isActiveMember(s) && customerUpdate(s, c);
+        allow delete: if false;
+      }
+      match /customerAccounts/{c} {
+        allow read: if isActiveMember(s) && can(s, 'customersView');
+        allow create: if isActiveMember(s) && accountCreate(s, c);
+        allow update: if isActiveMember(s) && accountUpdate(s, c);
+        allow delete: if false;
+      }
+      match /ledger/{id} {
+        allow read: if isActiveMember(s) && (can(s, 'customersView') || can(s, 'reports'));
+        allow create: if isActiveMember(s) && validLedger(s, id);
+        allow update, delete: if false;
+      }
+      match /payments/{id} {
+        allow read: if isActiveMember(s) && (can(s, 'customersView') || can(s, 'reports'));
+        allow create: if isActiveMember(s) && validPayment(s, id);
+        allow update, delete: if false;
+      }
+
       // ---------- sales (immutable; total verified; cashier sees only their own) ----------
       match /sales/{id} {
         allow get, list: if isManager(s)
-                         || (isActiveMember(s) && resource.data.uid == request.auth.uid);
+                         || (isActiveMember(s) && (resource.data.uid == request.auth.uid || can(s, 'reports')));
         allow create: if isActiveMember(s) && validSale(s, id);
         allow update, delete: if false;
       }
@@ -407,7 +574,7 @@ service cloud.firestore {
         allow update, delete: if false;
       }
       match /returns/{r} {
-        allow read: if isManager(s);
+        allow read: if isActiveMember(s) && can(s, 'reports');
         allow create: if isManager(s) && validReturn(s, r);
         allow update, delete: if false;
       }

@@ -30,6 +30,14 @@ async function seed() {
     await member('shopa', 'casOff', 'off', 'cashier', false);
     await member('shopb', 'mgrB', 'mgrb', 'manager');
     await member('shopb', 'casB', 'casb', 'cashier');
+    const perm = (s, uid, o = {}) => mk(`shops/${s}/perms/${uid}`, { cash: true, credit: false, customersEdit: false, customersView: false,
+      payments: false, profits: false, reports: false, closeAccount: false, ...o });
+    await perm('shopa', 'casA1'); await perm('shopa', 'casA2'); await perm('shopa', 'casOff'); await perm('shopb', 'casB');
+    const cust = (id, o = {}, bal = 0) => Promise.all([
+      mk(`shops/shopa/customers/${id}`, { name: 'عميل ' + id, creditEnabled: true, closed: false, updatedAt: T, createdAt: T, ...o }),
+      mk(`shops/shopa/customerAccounts/${id}`, { balance: bal, lastEntry: 'seed' })]);
+    await cust('k1', {}, 50); await cust('k0'); await cust('kNo', { creditEnabled: false }); await cust('kClosed', { closed: true });
+    await mk('shops/shopa/ledger/seed', { cid: 'k1', type: 'credit', amount: 50, ref: 'sOld', by: 'CAS1', uid: 'casA1', t: T });
     await mk('shops/shopa/products/p1', { name: 'رز', code: '111', price: 10, qty: 5, active: true });
     await mk('shops/shopa/products/p2', { name: 'سكر', code: '222', price: 4, qty: 20, active: true });
     await mk('shops/shopb/products/pb1', { name: 'شاي', code: '333', price: 8, qty: 9, active: true });
@@ -58,7 +66,14 @@ function saleBatch(db, saleId, uid, by, lines, over = {}) {
   const b = writeBatch(db);
   const items = over.items ?? lines.map(l => ({ pid: l.pid, n: l.n ?? l.pid, p: l.p, q: l.q }));
   let total = 0; items.forEach(l => { total += l.p * l.q; });
-  b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: over.total ?? total, ...(over.sale || {}) });
+  const tot = over.total ?? total;
+  b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'cash', ...(over.sale || {}) });
+  if (over.credit) {   // credit sale: sale.pay='credit' + ledger entry + account balance, all in the same batch
+    const cid = over.credit;
+    b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'credit', cid, ...(over.sale || {}) });
+    if (!over.noLedger) b.set(D(db, `shops/shopa/ledger/c_${saleId}`), { cid, type: 'credit', amount: over.ledgerAmt ?? tot, ref: saleId, by, uid, t: serverTimestamp() });
+    if (!over.noAccount) b.update(D(db, `shops/shopa/customerAccounts/${cid}`), { balance: increment(over.balDelta ?? tot), lastEntry: `c_${saleId}` });
+  }
   lines.forEach((l, i) => {
     if (!over.skipMove?.includes(l.pid))
       b.set(D(db, `shops/shopa/stockMoves/${saleId}_${l.pid}`), { pid: l.pid, name: l.n ?? l.pid, delta: -(over.moveQ?.[l.pid] ?? l.q), reason: 'sale', ref: saleId, line: i, by, uid, t: serverTimestamp() });
@@ -168,6 +183,8 @@ function createMemberBatch(db, shop, id, username, over = {}, o = {}) {
   const aid = o.aid ?? 'ma_' + id, b = writeBatch(db);
   if (!o.noAudit) b.set(D(db, `shops/${shop}/audit/${aid}`), auditDoc(o.kind ?? 'member-create', o.target ?? id, o.audit));
   b.set(D(db, `shops/${shop}/members/${id}`), { ...newCashier(shop, username, over), ...(o.noRef ? {} : { lastAudit: o.lastAudit ?? aid }) });
+  if (!o.noPerms) b.set(D(db, `shops/${shop}/perms/${id}`), { cash: true, credit: false, customersEdit: false, customersView: false,
+    payments: false, profits: false, reports: false, closeAccount: false, ...(o.perms || {}) });
   return b;
 }
 function editMemberBatch(db, id, fields, o = {}) {
@@ -565,6 +582,305 @@ test('direct stock increase by the manager without an audit/return trail is refu
 
 // ============================ F. migration window ============================
 const legacySale = () => ({ t: Timestamp.fromMillis(1700000000000), uid: 'casA1', by: 'hus', items: { p1: { n: 'رز', p: 10, q: 1 } }, total: 10, legacy: true });
+
+
+// ============================ F. per-cashier permissions, customers, credit, payments ============================
+const permsOf = async (uid) => { let d; await env.withSecurityRulesDisabled(async (c) => { d = (await getDoc(D(c.firestore(), `shops/shopa/perms/${uid}`))).data(); }); return d; };
+const balOf = async (cid) => { let d; await env.withSecurityRulesDisabled(async (c) => { d = (await getDoc(D(c.firestore(), `shops/shopa/customerAccounts/${cid}`))).data(); }); return d.balance; };
+const setPerms = (uid, o) => env.withSecurityRulesDisabled(async (c) => { await updateDoc(D(c.firestore(), `shops/shopa/perms/${uid}`), o); });
+const casWith = (o) => setPerms('casA1', o);
+// Manager flips ONE permission: audit doc (kind perm-change, from/to) + perms update, one atomic batch.
+function permBatch(db, uid, key, from, to, o = {}) {
+  const aid = o.aid ?? `pc_${uid}_${key}_${String(to)}`; const b = writeBatch(db);
+  if (!o.noAudit) b.set(D(db, `shops/shopa/audit/${aid}`), auditDoc(o.kind ?? 'perm-change', o.target ?? uid,
+    { detail: { perm: key, from: o.afrom ?? from, to: o.ato ?? to }, ...(o.audit || {}) }));
+  b.update(D(db, `shops/shopa/perms/${uid}`), { [key]: to, ...(o.extra || {}), ...(o.noRef ? {} : { lastAudit: o.lastAudit ?? aid }) });
+  return b;
+}
+function payBatch(db, uid, by, pid, cid, amount, o = {}) {
+  const b = writeBatch(db);
+  if (!o.noPay) b.set(D(db, `shops/shopa/payments/${pid}`), { cid, amount, by, uid, t: serverTimestamp(), ...(o.pay || {}) });
+  if (!o.noLedger) b.set(D(db, `shops/shopa/ledger/p_${pid}`), { cid, type: 'payment', amount: o.ledgerAmt ?? amount, ref: pid, by, uid, t: serverTimestamp() });
+  if (!o.noAccount) b.update(D(db, `shops/shopa/customerAccounts/${cid}`), { balance: increment(o.balDelta ?? -amount), lastEntry: `p_${pid}` });
+  return b;
+}
+function newCustBatch(db, id, o = {}) {
+  const b = writeBatch(db);
+  b.set(D(db, `shops/shopa/customers/${id}`), { name: 'جديد', creditEnabled: false, closed: false, updatedAt: serverTimestamp(), createdAt: serverTimestamp(), ...(o.cust || {}) });
+  if (!o.noAccount) b.set(D(db, `shops/shopa/customerAccounts/${id}`), { balance: 0, ...(o.acct || {}) });
+  return b;
+}
+const custUpd = (db, id, f) => updateDoc(D(db, `shops/shopa/customers/${id}`), { ...f, updatedAt: serverTimestamp() });
+const C1 = { pid: 'p1', n: 'رز', p: 10 };
+
+test('PERMS: manager changes one cashier permission with an audit entry (cashier, permission, old, new, who, when)', async () => {
+  await assertSucceeds(permBatch(mgrA(), 'casA1', 'credit', false, true).commit());
+  eq((await permsOf('casA1')).credit, true, 'credit now on');
+  const a = await new Promise(async (res) => { await env.withSecurityRulesDisabled(async (c) => res((await getDoc(D(c.firestore(), 'shops/shopa/audit/pc_casA1_credit_true'))).data())); });
+  eq(a.kind, 'perm-change'); eq(a.target, 'casA1'); eq(a.detail.perm, 'credit'); eq(a.detail.from, false); eq(a.detail.to, true); eq(a.by, 'MGRA'); eq(a.uid, 'mgrA');
+});
+test('PERMS: IMMEDIATE EFFECT without re-login — the same cashier session is allowed, then blocked, on the very next request', async () => {
+  const db = cas1();                                     // one long-lived session, never re-authenticated
+  await assertFails(saleBatch(db, 'im1', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'k1' }).commit());
+  await assertSucceeds(permBatch(mgrA(), 'casA1', 'credit', false, true).commit());
+  await assertSucceeds(saleBatch(db, 'im2', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'k1' }).commit());
+  await assertSucceeds(permBatch(mgrA(), 'casA1', 'credit', true, false, { aid: 'off' }).commit());
+  await assertFails(saleBatch(db, 'im3', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'k1' }).commit());
+  eq(await qtyOf('p1'), 4, 'only the allowed sale deducted stock');
+});
+test('PERMS: a cashier can read ONLY their own permission doc; never list; never write (own or others)', async () => {
+  await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/perms/casA1')));
+  await assertFails(getDoc(D(cas1(), 'shops/shopa/perms/casA2')));
+  await assertFails(getDocs(collection(cas1(), 'shops/shopa/perms')));
+  await assertSucceeds(getDocs(collection(mgrA(), 'shops/shopa/perms')));
+  await assertFails(permBatch(cas1(), 'casA1', 'credit', false, true).commit());        // self-grant with a forged audit
+  await assertFails(updateDoc(D(cas1(), 'shops/shopa/perms/casA1'), { credit: true }));  // direct SDK write
+  await assertFails(updateDoc(D(cas1(), 'shops/shopa/perms/casA2'), { credit: true }));
+  await assertFails(setDoc(D(cas1(), 'shops/shopa/perms/casA1'), { cash: true, credit: true, customersEdit: true, customersView: true, payments: true, profits: true, reports: true, closeAccount: true }));
+  await assertFails(deleteDoc(D(cas1(), 'shops/shopa/perms/casA1')));
+  eq((await permsOf('casA1')).credit, false, 'unchanged');
+});
+test('PERMS: change integrity — audit mandatory, truthful from/to, one permission per request, right target, never reused', async () => {
+  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/perms/casA1'), { credit: true, lastAudit: 'x' }));          // no audit doc
+  await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, true, { noAudit: true, lastAudit: 'ghost' }).commit());
+  await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, true, { noRef: true }).commit());               // audit but no reference
+  await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, true, { afrom: true }).commit());               // lying about the old value
+  await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, true, { ato: false }).commit());                 // lying about the new value
+  await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, true, { target: 'casA2' }).commit());           // audit about another cashier
+  await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, true, { kind: 'member-update' }).commit());      // wrong kind
+  await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, true, { audit: { uid: 'casA1' } }).commit());    // forged actor
+  await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, true, { extra: { profits: true } }).commit());   // two permissions at once
+  await assertFails(permBatch(mgrA(), 'casA1', 'cash', true, true).commit());                                    // no-op change
+  await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, 'yes').commit());                                // non-boolean
+  await assertFails(permBatch(mgrA(), 'casA1', 'isAdmin', undefined, true).commit());                            // unknown permission
+  await assertSucceeds(permBatch(mgrA(), 'casA1', 'credit', false, true, { aid: 'once' }).commit());
+  await assertFails(permBatch(mgrA(), 'casA1', 'profits', false, true, { aid: 'once' }).commit());              // audit id already consumed
+  eq((await permsOf('casA1')).profits, false, 'profits untouched');
+});
+test('PERMS: a manager of another shop, and the super admin, cannot change or read permissions', async () => {
+  await assertFails(permBatch(mgrB(), 'casA1', 'credit', false, true).commit());
+  await assertFails(getDoc(D(mgrB(), 'shops/shopa/perms/casA1')));
+  await assertFails(getDoc(D(root(), 'shops/shopa/perms/casA1')));
+  await assertFails(updateDoc(D(root(), 'shops/shopa/perms/casA1'), { credit: true }));
+  await assertFails(getDoc(D(casB(), 'shops/shopa/perms/casA1')));
+});
+test('PERMS: changing ONE cashier never affects another cashier (all eight switches)', async () => {
+  const keys = ['cash', 'credit', 'customersEdit', 'customersView', 'payments', 'profits', 'reports', 'closeAccount'];
+  const before = await permsOf('casA2');
+  for (const k of keys) {
+    const cur = (await permsOf('casA1'))[k];
+    await assertSucceeds(permBatch(mgrA(), 'casA1', k, cur, !cur, { aid: 'i_' + k }).commit());
+  }
+  const after = await permsOf('casA2');
+  eq(JSON.stringify(after), JSON.stringify(before), 'cashier 2 untouched');
+  // behaviour, not just data: cashier 1 now sells on credit, cashier 2 still cannot, and can still sell cash
+  await assertSucceeds(saleBatch(cas1(), 'ind1', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'k1' }).commit());
+  await assertFails(saleBatch(cas2(), 'ind2', 'casA2', 'CAS2', [{ ...C1, q: 1 }], { credit: 'k1' }).commit());
+  await assertSucceeds(saleBatch(cas2(), 'ind3', 'casA2', 'CAS2', [{ ...C1, q: 1 }]).commit());
+});
+test('PERMS: new cashier is created WITH a least-privilege permission doc (only cash); elevated defaults or missing doc are refused', async () => {
+  await assertSucceeds(createMemberBatch(mgrA(), 'shopa', 'n1', 'ali').commit());
+  eq((await permsOf('n1')).cash, true); eq((await permsOf('n1')).profits, false);
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'n2', 'bo', {}, { noPerms: true }).commit());
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'n3', 'cy', {}, { perms: { profits: true } }).commit());
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'n4', 'dz', {}, { perms: { credit: true } }).commit());
+  await assertFails(createMemberBatch(mgrA(), 'shopa', 'n5', 'ed', {}, { perms: { isAdmin: true } }).commit());
+});
+test('PERMS: a legacy cashier with NO permission doc is denied sales and all gated data (fail closed)', async () => {
+  await env.withSecurityRulesDisabled(async (c) => { await deleteDoc(D(c.firestore(), 'shops/shopa/perms/casA1')); });
+  await assertFails(saleBatch(cas1(), 'lg1', 'casA1', 'CAS1', [{ ...C1, q: 1 }]).commit());
+  await assertFails(getDoc(D(cas1(), 'shops/shopa/customers/k1')));
+  await assertFails(getDoc(D(cas1(), 'shops/shopa/saleCosts/s0')));
+});
+
+test('CASH SALE: needs the cash permission; revoking it blocks the sale in Firestore and leaves stock untouched', async () => {
+  await assertSucceeds(saleBatch(cas1(), 'c1', 'casA1', 'CAS1', [{ ...C1, q: 1 }]).commit());
+  await casWith({ cash: false });
+  await assertFails(saleBatch(cas1(), 'c2', 'casA1', 'CAS1', [{ ...C1, q: 1 }]).commit());
+  eq(await qtyOf('p1'), 4);
+  await assertSucceeds(saleBatch(cas2(), 'c3', 'casA2', 'CAS2', [{ ...C1, q: 1 }]).commit());   // others unaffected
+  await assertSucceeds(saleBatch(mgrA(), 'c4', 'mgrA', 'MGRA', [{ ...C1, q: 1 }]).commit());     // manager always can
+});
+test('CREDIT SALE: stock deducted immediately, sale marked credit, debt recorded on the customer, ledger entry written', async () => {
+  await casWith({ credit: true });
+  await assertSucceeds(saleBatch(cas1(), 'cr1', 'casA1', 'CAS1', [{ ...C1, q: 2 }, { ...P2, q: 3 }], { credit: 'k1' }).commit());
+  eq(await qtyOf('p1'), 3, 'stock deducted now'); eq(await qtyOf('p2'), 17);
+  eq(await balOf('k1'), 82, 'debt 50 + 32');
+  eq(await exists('shops/shopa/ledger/c_cr1'), true); eq(await exists('shops/shopa/stockMoves/cr1_p1'), true);
+});
+test('CREDIT SALE needs the credit permission, independent of cash: credit-only cashier can sell on credit but not cash', async () => {
+  await casWith({ credit: true, cash: false });
+  await assertSucceeds(saleBatch(cas1(), 'co1', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'k1' }).commit());
+  await assertFails(saleBatch(cas1(), 'co2', 'casA1', 'CAS1', [{ ...C1, q: 1 }]).commit());
+});
+test('CREDIT SALE blocked in Firestore when the permission is off: no stock change, no debt, no ledger', async () => {
+  await assertFails(saleBatch(cas1(), 'cx1', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'k1' }).commit());
+  eq(await qtyOf('p1'), 5); eq(await balOf('k1'), 50); eq(await exists('shops/shopa/ledger/c_cx1'), false); eq(await exists('shops/shopa/sales/cx1'), false);
+});
+test('CREDIT SALE: per-customer switch — credit disabled, closed or unknown customers are refused', async () => {
+  await casWith({ credit: true });
+  await assertFails(saleBatch(cas1(), 'cd1', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'kNo' }).commit());
+  await assertFails(saleBatch(cas1(), 'cd2', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'kClosed' }).commit());
+  await assertFails(saleBatch(cas1(), 'cd3', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'ghost' }).commit());
+  await assertFails(saleBatch(cas1(), 'cd4', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'shopb' }).commit());
+  eq(await qtyOf('p1'), 5);
+  await assertSucceeds(updateDoc(D(mgrA(), 'shops/shopa/customers/k0'), { creditEnabled: false, updatedAt: serverTimestamp() }));
+  await assertFails(saleBatch(cas1(), 'cd5', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'k0' }).commit());   // manager just switched it off
+});
+test('CREDIT SALE tampering: missing/forged ledger or balance, mismatched pay/cid, replay — all refused', async () => {
+  await casWith({ credit: true });
+  const L = [{ ...C1, q: 1 }];
+  await assertFails(saleBatch(cas1(), 't1', 'casA1', 'CAS1', L, { credit: 'k1', noLedger: true }).commit());
+  await assertFails(saleBatch(cas1(), 't2', 'casA1', 'CAS1', L, { credit: 'k1', noAccount: true }).commit());   // debt not recorded
+  await assertFails(saleBatch(cas1(), 't3', 'casA1', 'CAS1', L, { credit: 'k1', balDelta: 1 }).commit());       // debt understated
+  await assertFails(saleBatch(cas1(), 't4', 'casA1', 'CAS1', L, { credit: 'k1', ledgerAmt: 1 }).commit());      // ledger amount != total
+  await assertFails(saleBatch(cas1(), 't5', 'casA1', 'CAS1', L, { sale: { pay: 'cash' } }).commit());           // cash sale with a customer id
+  await assertFails(saleBatch(cas1(), 't6', 'casA1', 'CAS1', L, { credit: 'k1', sale: { pay: 'free' } }).commit());
+  await assertFails(saleBatch(cas1(), 't7', 'casA1', 'CAS1', L, { credit: 'k1', sale: { cid: 'k0' } }).commit());  // ledger customer != sale customer
+  await assertFails(saleBatch(cas1(), 't8', 'casA1', 'CAS1', L, { credit: 'k1', balDelta: -10 }).commit());     // debt lowered during a "sale"
+  await assertSucceeds(saleBatch(cas1(), 't9', 'casA1', 'CAS1', L, { credit: 'k1' }).commit());
+  await assertFails(saleBatch(cas1(), 't9', 'casA1', 'CAS1', L, { credit: 'k1' }).commit());                    // resend: refused, debt once
+  eq(await balOf('k1'), 60); eq(await qtyOf('p1'), 4);
+});
+test('CREDIT SALE basket sizes 1..6 (reports the first failing size)', async () => {
+  await casWith({ credit: true });
+  await env.withSecurityRulesDisabled(async (c) => { const adm = c.firestore();
+    for (let i = 0; i < 8; i++) await setDoc(D(adm, `shops/shopa/products/b${i}`), { name: `b${i}`, price: 2, qty: 10, active: true }); });
+  const lines = (n) => Array.from({ length: n }, (_, i) => ({ pid: `b${i}`, n: `b${i}`, p: 2, q: 1 }));
+  const report = [];
+  for (let n = 1; n <= 6; n++) {
+    try { await assertSucceeds(saleBatch(cas1(), 'ck' + n, 'casA1', 'CAS1', lines(n), { credit: 'k1' }).commit()); report.push(`${n}:ok`); }
+    catch (e) { report.push(`${n}:FAIL(${String(e.message).replace(/\s+/g, ' ').slice(0, 200)})`); }
+  }
+  console.log('CREDIT BASKET REPORT ' + report.join(' | '));
+  if (report.some(x => x.includes('FAIL'))) throw new Error('credit basket sizes: ' + report.join(' | '));
+  await assertFails(saleBatch(cas1(), 'ck7', 'casA1', 'CAS1', lines(7), { credit: 'k1' }).commit());
+});
+
+test('PAYMENTS: partial then full payment; balance falls, immutable payment + ledger rows written; needs the payments permission', async () => {
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'pay0', 'k1', 20).commit());   // no permission
+  await casWith({ payments: true });
+  await assertSucceeds(payBatch(cas1(), 'casA1', 'CAS1', 'pay1', 'k1', 20).commit());
+  eq(await balOf('k1'), 30);
+  await assertSucceeds(payBatch(cas1(), 'casA1', 'CAS1', 'pay2', 'k1', 30).commit());
+  eq(await balOf('k1'), 0);
+  eq(await exists('shops/shopa/payments/pay2'), true); eq(await exists('shops/shopa/ledger/p_pay2'), true);
+});
+test('PAYMENTS: overpayment, zero/negative, forged balance/ledger, missing rows, replay and wrong customer are refused', async () => {
+  await casWith({ payments: true });
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'q1', 'k1', 51).commit());                    // overpay
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'q2', 'k1', 0).commit());
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'q3', 'k1', -5).commit());
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'q4', 'k1', 10, { balDelta: -40 }).commit()); // balance cut more than paid
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'q5', 'k1', 10, { balDelta: +10 }).commit()); // balance RAISED by a "payment"
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'q6', 'k1', 10, { noLedger: true }).commit());
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'q7', 'k1', 10, { noAccount: true }).commit());
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'q8', 'k1', 10, { noPay: true }).commit());
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'q9', 'k1', 10, { ledgerAmt: 5 }).commit());
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'qa', 'k1', 10, { pay: { uid: 'casA2' } }).commit());
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'qb', 'k1', 10, { pay: { by: 'MGRA' } }).commit());
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'qc', 'k1', 10, { pay: { extra: 1 } }).commit());
+  eq(await balOf('k1'), 50, 'nothing leaked through');
+  await assertSucceeds(payBatch(cas1(), 'casA1', 'CAS1', 'ok1', 'k1', 10).commit());
+  await assertFails(payBatch(cas1(), 'casA1', 'CAS1', 'ok1', 'k1', 10).commit());                   // replay of same payment id
+  eq(await balOf('k1'), 40);
+});
+test('PAYMENTS & LEDGER ARE IMMUTABLE: no update/delete by cashier, manager or super admin; account cannot be deleted', async () => {
+  await casWith({ payments: true });
+  await assertSucceeds(payBatch(cas1(), 'casA1', 'CAS1', 'im', 'k1', 10).commit());
+  for (const db of [cas1(), mgrA(), root()]) {
+    await assertFails(updateDoc(D(db, 'shops/shopa/payments/im'), { amount: 1 }));
+    await assertFails(deleteDoc(D(db, 'shops/shopa/payments/im')));
+    await assertFails(updateDoc(D(db, 'shops/shopa/ledger/p_im'), { amount: 1 }));
+    await assertFails(deleteDoc(D(db, 'shops/shopa/ledger/p_im')));
+    await assertFails(deleteDoc(D(db, 'shops/shopa/ledger/seed')));
+  }
+  await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/customerAccounts/k1')));
+  await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/customers/k1')));
+});
+test('BALANCE CANNOT MOVE WITHOUT A LEDGER ENTRY: direct SDK writes by cashier or manager are refused', async () => {
+  await casWith({ payments: true, credit: true, customersEdit: true });
+  for (const db of [cas1(), mgrA()]) {
+    await assertFails(updateDoc(D(db, 'shops/shopa/customerAccounts/k1'), { balance: 0 }));
+    await assertFails(updateDoc(D(db, 'shops/shopa/customerAccounts/k1'), { balance: increment(-50), lastEntry: 'zzz' }));
+    await assertFails(updateDoc(D(db, 'shops/shopa/customerAccounts/k1'), { balance: 999999 }));
+    await assertFails(setDoc(D(db, 'shops/shopa/ledger/free'), { cid: 'k1', type: 'payment', amount: 50, ref: 'free', by: 'X', uid: db === mgrA() ? 'mgrA' : 'casA1', t: serverTimestamp() }));
+  }
+  eq(await balOf('k1'), 50);
+});
+test('A LEDGER "credit" ENTRY CANNOT BE FAKED WITHOUT A REAL CREDIT SALE (no debt can be invented or reassigned)', async () => {
+  await casWith({ credit: true });
+  const b = writeBatch(cas1());
+  b.set(D(cas1(), 'shops/shopa/ledger/c_fake'), { cid: 'k0', type: 'credit', amount: 100, ref: 'fake', by: 'CAS1', uid: 'casA1', t: serverTimestamp() });
+  b.update(D(cas1(), 'shops/shopa/customerAccounts/k0'), { balance: increment(100), lastEntry: 'c_fake' });
+  await assertFails(b.commit());
+  eq(await balOf('k0'), 0);
+});
+
+test('CUSTOMERS: create/edit needs customersEdit; a cashier can never enable credit for a customer; manager can', async () => {
+  await assertFails(newCustBatch(cas1(), 'n1').commit());
+  await casWith({ customersEdit: true });
+  await assertSucceeds(newCustBatch(cas1(), 'n1').commit());
+  await assertFails(newCustBatch(cas1(), 'n2', { cust: { creditEnabled: true } }).commit());          // cashier cannot grant credit
+  await assertFails(newCustBatch(cas1(), 'n3', { acct: { balance: 500 } }).commit());                 // opening debt invented
+  await assertFails(newCustBatch(cas1(), 'n4', { noAccount: true }).commit());
+  await assertFails(newCustBatch(cas1(), 'n1').commit());                                              // already exists as create
+  await assertSucceeds(custUpd(cas1(), 'n1', { name: 'اسم جديد' }));
+  await assertFails(custUpd(cas1(), 'n1', { creditEnabled: true }));
+  await assertSucceeds(custUpd(mgrA(), 'n1', { creditEnabled: true }));
+  await assertFails(custUpd(cas2(), 'n1', { name: 'x' }));                                             // cas2 has no customersEdit
+  await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/customers/n1')));
+});
+test('CUSTOMERS: closing an account needs closeAccount AND zero balance; only the manager can reopen', async () => {
+  await casWith({ closeAccount: true, customersEdit: true });
+  await assertFails(custUpd(cas1(), 'k1', { closed: true }));          // owes 50
+  await assertSucceeds(custUpd(cas1(), 'k0', { closed: true }));
+  await assertFails(custUpd(cas1(), 'k0', { closed: false }));         // cannot reopen
+  await assertFails(custUpd(cas2(), 'kNo', { closed: true }));         // cas2 lacks closeAccount
+  await assertSucceeds(custUpd(mgrA(), 'k0', { closed: false }));
+  await assertFails(saleBatch(cas1(), 'cl1', 'casA1', 'CAS1', [{ ...C1, q: 1 }], { credit: 'kClosed' }).commit());
+});
+test('READ GATING: customers/balances/ledger/payments need the matching permission; costs/profit need profits; reports need reports', async () => {
+  const can = (db, p) => assertSucceeds(getDoc(D(db, p))); const no = (db, p) => assertFails(getDoc(D(db, p)));
+  await no(cas1(), 'shops/shopa/customers/k1'); await no(cas1(), 'shops/shopa/customerAccounts/k1');
+  await no(cas1(), 'shops/shopa/ledger/seed'); await no(cas1(), 'shops/shopa/saleCosts/s0'); await no(cas1(), 'shops/shopa/costHistory/h_p1_0');
+  await assertFails(getDocs(collection(cas1(), 'shops/shopa/sales')));       // own-sales query is allowed only with the where() filter
+  await casWith({ customersView: true });
+  await can(cas1(), 'shops/shopa/customers/k1'); await can(cas1(), 'shops/shopa/customerAccounts/k1'); await can(cas1(), 'shops/shopa/ledger/seed');
+  await no(cas1(), 'shops/shopa/saleCosts/s0');                              // seeing debts is NOT seeing profit
+  await casWith({ customersView: false, profits: true });
+  await can(cas1(), 'shops/shopa/saleCosts/s0'); await can(cas1(), 'shops/shopa/costHistory/h_p1_0');
+  await no(cas1(), 'shops/shopa/customerAccounts/k1');                        // and profit is NOT debts
+  await no(cas2(), 'shops/shopa/saleCosts/s0');                               // other cashier still blind
+  await casWith({ profits: false, reports: true });
+  await assertSucceeds(getDocs(collection(cas1(), 'shops/shopa/sales')));    // all shop sales for reports
+  await assertFails(getDocs(collection(cas2(), 'shops/shopa/sales')));
+  await no(cas1(), 'shops/shopa/saleCosts/s0');                               // reports without profits: still no cost
+});
+test('CROSS-SHOP ISOLATION for the new collections: no read, no write, no credit sale, no payment, no permission change', async () => {
+  for (const db of [casB(), mgrB(), root()]) {
+    await assertFails(getDoc(D(db, 'shops/shopa/customers/k1')));
+    await assertFails(getDoc(D(db, 'shops/shopa/customerAccounts/k1')));
+    await assertFails(getDocs(collection(db, 'shops/shopa/ledger')));
+    await assertFails(getDocs(collection(db, 'shops/shopa/payments')));
+  }
+  await assertFails(updateDoc(D(mgrB(), 'shops/shopa/customerAccounts/k1'), { balance: 0 }));
+  await assertFails(newCustBatch(mgrB(), 'x1').commit());
+  await assertFails(payBatch(mgrB(), 'mgrB', 'MGRB', 'xp', 'k1', 10).commit());
+  await assertFails(custUpd(mgrB(), 'k1', { creditEnabled: false }));
+});
+test('UNAUTHENTICATED / STRANGER direct access to the new collections is refused', async () => {
+  for (const db of [anon(), eve()]) {
+    await assertFails(getDoc(D(db, 'shops/shopa/customers/k1')));
+    await assertFails(getDoc(D(db, 'shops/shopa/perms/casA1')));
+    await assertFails(setDoc(D(db, 'shops/shopa/payments/z'), { cid: 'k1', amount: 1, by: 'x', uid: 'eve', t: serverTimestamp() }));
+  }
+});
+test('DEACTIVATED cashier keeps no customer/credit/payment access even if the permission doc says yes', async () => {
+  await setPerms('casOff', { credit: true, payments: true, customersView: true });
+  await assertFails(getDoc(D(casOff(), 'shops/shopa/customers/k1')));
+  await assertFails(saleBatch(casOff(), 'of1', 'casOff', 'OFF', [{ ...C1, q: 1 }], { credit: 'k1' }).commit());
+});
 test('migration is CLOSED by default: nobody can write historical data', async () => {
   await assertFails(setDoc(D(root(), 'shops/shopa/sales/L1'), legacySale()));
   await assertFails(setDoc(D(mgrA(), 'shops/shopa/sales/L1'), legacySale()));
