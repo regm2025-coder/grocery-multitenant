@@ -652,7 +652,7 @@ test('PERMS: change integrity — audit mandatory, truthful from/to, one permiss
   await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, true, { extra: { profits: true } }).commit());   // two permissions at once
   await assertFails(permBatch(mgrA(), 'casA1', 'cash', true, true).commit());                                    // no-op change
   await assertFails(permBatch(mgrA(), 'casA1', 'credit', false, 'yes').commit());                                // non-boolean
-  await assertFails(permBatch(mgrA(), 'casA1', 'isAdmin', undefined, true).commit());                            // unknown permission
+  await assertFails(permBatch(mgrA(), 'casA1', 'isAdmin', false, true).commit());                            // unknown permission
   await assertSucceeds(permBatch(mgrA(), 'casA1', 'credit', false, true, { aid: 'once' }).commit());
   await assertFails(permBatch(mgrA(), 'casA1', 'profits', false, true, { aid: 'once' }).commit());              // audit id already consumed
   eq((await permsOf('casA1')).profits, false, 'profits untouched');
@@ -734,7 +734,7 @@ test('CREDIT SALE tampering: missing/forged ledger or balance, mismatched pay/ci
   await assertFails(saleBatch(cas1(), 't2', 'casA1', 'CAS1', L, { credit: 'k1', noAccount: true }).commit());   // debt not recorded
   await assertFails(saleBatch(cas1(), 't3', 'casA1', 'CAS1', L, { credit: 'k1', balDelta: 1 }).commit());       // debt understated
   await assertFails(saleBatch(cas1(), 't4', 'casA1', 'CAS1', L, { credit: 'k1', ledgerAmt: 1 }).commit());      // ledger amount != total
-  await assertFails(saleBatch(cas1(), 't5', 'casA1', 'CAS1', L, { sale: { pay: 'cash' } }).commit());           // cash sale with a customer id
+  await assertFails(saleBatch(cas1(), 't5', 'casA1', 'CAS1', L, { sale: { cid: 'k1' } }).commit());           // cash sale carrying a customer id
   await assertFails(saleBatch(cas1(), 't6', 'casA1', 'CAS1', L, { credit: 'k1', sale: { pay: 'free' } }).commit());
   await assertFails(saleBatch(cas1(), 't7', 'casA1', 'CAS1', L, { credit: 'k1', sale: { cid: 'k0' } }).commit());  // ledger customer != sale customer
   await assertFails(saleBatch(cas1(), 't8', 'casA1', 'CAS1', L, { credit: 'k1', balDelta: -10 }).commit());     // debt lowered during a "sale"
@@ -810,9 +810,9 @@ test('BALANCE CANNOT MOVE WITHOUT A LEDGER ENTRY: direct SDK writes by cashier o
 });
 test('A LEDGER "credit" ENTRY CANNOT BE FAKED WITHOUT A REAL CREDIT SALE (no debt can be invented or reassigned)', async () => {
   await casWith({ credit: true });
-  const b = writeBatch(cas1());
-  b.set(D(cas1(), 'shops/shopa/ledger/c_fake'), { cid: 'k0', type: 'credit', amount: 100, ref: 'fake', by: 'CAS1', uid: 'casA1', t: serverTimestamp() });
-  b.update(D(cas1(), 'shops/shopa/customerAccounts/k0'), { balance: increment(100), lastEntry: 'c_fake' });
+  const db = cas1(), b = writeBatch(db);
+  b.set(D(db, 'shops/shopa/ledger/c_fake'), { cid: 'k0', type: 'credit', amount: 100, ref: 'fake', by: 'CAS1', uid: 'casA1', t: serverTimestamp() });
+  b.update(D(db, 'shops/shopa/customerAccounts/k0'), { balance: increment(100), lastEntry: 'c_fake' });
   await assertFails(b.commit());
   eq(await balOf('k0'), 0);
 });

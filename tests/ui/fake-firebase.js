@@ -18,7 +18,8 @@
     get:async()=>{rec('get',path);return snap(path.split('/').pop(),store.docs[path])},
     set:async d=>{store.docs[path]=applyData(null,d,false);store.writes.push(path);notify()},
     update:async d=>{if(!store.docs[path])throw Object.assign(new Error('nf'),{code:'not-found'});store.docs[path]=applyData(store.docs[path],d,true);store.writes.push(path);notify()},
-    delete:async()=>{delete store.docs[path];notify()}}}
+    delete:async()=>{delete store.docs[path];notify()},
+    onSnapshot:(cb)=>{const id=path.split('/').pop();const fire=()=>{rec('listen',path);cb(snap(id,store.docs[path]))};const l=()=>setTimeout(fire,0);listeners.push(l);l();return()=>{const i=listeners.indexOf(l);if(i>=0)listeners.splice(i,1)}}}}
   function colRef(path,filters=[]){
     const run=()=>Object.keys(store.docs).filter(p=>parent(p)===path).map(p=>[p,store.docs[p]]).filter(([p,d])=>filters.every(f=>{const v=d[f.f],x=v instanceof TS?v.ms:v,y=f.v instanceof TS?f.v.ms:f.v;return f.o==='=='?x===y:f.o==='>='?x>=y:f.o==='<'?x<y:true}));
     const q={path,doc:id=>docRef(path+'/'+(id||('auto'+(++seq)))),
@@ -42,5 +43,6 @@
   function getApp(name,cfg){name=name||'[DEFAULT]';if(!apps[name]){const app={secondary:name!=='[DEFAULT]'};app._auth=mkAuth(app);app._db=mkDb();app.auth=()=>app._auth;app.firestore=()=>app._db;app.delete=async()=>{};apps[name]=app}return apps[name]}
   const firebase={initializeApp:(cfg,name)=>getApp(name,cfg),auth:()=>getApp().auth(),firestore:()=>getApp().firestore()};
   firebase.firestore=Object.assign(()=>getApp().firestore(),{FieldValue:{serverTimestamp:()=>SV,increment:inc},Timestamp:TS});
+  window.__setDoc=(p,d)=>{store.docs[p]=d;notify()};   // test hook: simulates ANOTHER device (e.g. the manager) changing data
   window.firebase=firebase;
 })();

@@ -15,6 +15,9 @@ const seed = () => {
     ['shops/shopa/products/p2', { name: 'سكر', code: '222', price: 4, qty: 1, active: true }],
     ...[0, 1, 2, 3, 4, 5, 6, 7].map(i => ['shops/shopa/products/m' + i, { name: 'م' + i, price: 2, qty: 9, active: true }]),
     ['shops/shopa/costHistory/h_p1_0', { pid: 'p1', cost: 7, t: { ms: 0 } }],
+    ['shops/shopa/perms/casA1', { cash: true, credit: false, customersEdit: false, customersView: false, payments: false, profits: false, reports: false, closeAccount: false }], ['shops/shopa/perms/casNew', { cash: true, credit: false, customersEdit: false, customersView: false, payments: false, profits: false, reports: false, closeAccount: false }],
+    ['shops/shopa/customers/k1', { name: 'أبو سعد', creditEnabled: true, closed: false }], ['shops/shopa/customerAccounts/k1', { balance: 20, lastEntry: 'seed' }],
+    ['shops/shopa/customers/kNo', { name: 'ممنوع', creditEnabled: false, closed: false }], ['shops/shopa/customerAccounts/kNo', { balance: 0 }],
     ['shops/shopb/products/pb', { name: 'شاي-ب', code: '9', price: 8, qty: 9, active: true }],
   ]);
   const users = { [E('owner', 'admin')]: { uid: 'root', pass: 'rootpass1' }, [E('mgra', 'shopa')]: { uid: 'mgrA', pass: 'mgrpass12' },
@@ -143,6 +146,7 @@ const seed = () => {
   const ch = st.docs['shops/shopa/costHistory/' + np[1].lastAudit + '_' + np[0].split('/').pop()]; ok(ch && ch.cost === 12 && ch.lastAudit === np[1].lastAudit && ch.by === 'MGRA', 'cost stored as an append-only costHistory entry linked to its audit (manager-only path)');
   ok(p.errs.length === 0, 'no JS errors (manager): ' + p.errs.join('|'));
 
+
   // 4) forced password change on first login
   await p.click('#out'); await login(p, 'shopa', 'newb', 'temp12345');
   ok(!(await p.$eval('#chg', e => e.classList.contains('hide'))), 'first login shows the change-password screen');
@@ -162,6 +166,73 @@ const seed = () => {
   ok(st.reads.filter(r => r.as === E('owner', 'admin')).every(r => !/\/(products|sales|costHistory|saleCosts)/.test(r.p)), 'super admin UI never read any shop business data');
   await p.fill('#sc', 'admin'); await p.fill('#sn', 'x'); await p.fill('#smn', 'x'); await p.fill('#smp', 'Mgr12345pw'); await p.click('#sadd'); ok(!(await store(p)).docs['shops/admin'], 'reserved code "admin" refused');
   ok(p.errs.length === 0, 'no JS errors (super admin): ' + p.errs.join('|'));
+
+  // 7) PERMISSIONS in the UI: immediate effect, gated tabs, credit blocked in the UI, cost/profit hidden unless enabled
+  p = await open(); await login(p, 'shopa', 'cas1', 'caspass12');
+  const optsOf = () => p.$$eval('#paym option', o => o.map(x => x.value));
+  ok(JSON.stringify(await optsOf()) === JSON.stringify(['cash']), 'cash-only cashier: payment selector offers cash only');
+  ok(!(await p.$$eval('#tabsbar button', b => b.map(x => x.textContent))).some(t => /العملاء|التقارير|الصلاحيات/.test(t)), 'no customers / reports / permissions tabs without permission');
+  const pm = (o) => ({ cash: true, credit: false, customersEdit: false, customersView: false, payments: false, profits: false, reports: false, closeAccount: false, ...o });
+  const setP = async (o) => { await p.evaluate(x => window.__setDoc('shops/shopa/perms/casA1', x), pm(o)); await p.waitForTimeout(150); };
+  await setP({ credit: true });   // "the manager" enables credit; the cashier does NOT log out
+  ok(JSON.stringify(await optsOf()) === JSON.stringify(['cash', 'credit']), 'enabling credit shows it immediately, without logout');
+  ok((await p.$$eval('#tabsbar button', b => b.map(x => x.textContent))).includes('العملاء'), 'customers tab appears with the credit permission');
+  await p.selectOption('#paym', 'credit'); await p.click('.prod >> text=رز');
+  ok(await p.$eval('#pay', e => e.disabled), 'credit sale without a customer: pay button disabled');
+  ok(!(await p.$$eval('#custsel option', o => o.map(x => x.textContent))).includes('ممنوع'), 'customers with credit disabled are not offered');
+  await p.selectOption('#custsel', 'k1'); await p.click('#pay'); await p.waitForTimeout(300);
+  st = await store(p); const cs = Object.entries(st.docs).filter(([k, v]) => k.startsWith('shops/shopa/sales/') && v.pay === 'credit');
+  ok(cs.length === 1 && cs[0][1].cid === 'k1' && cs[0][1].total === 10, 'credit sale doc: pay=credit, cid, total');
+  const csid = cs[0][0].split('/').pop(); const led = st.docs['shops/shopa/ledger/c_' + csid];
+  ok(led && led.type === 'credit' && led.amount === 10 && led.cid === 'k1' && led.ref === csid, 'ledger entry written with the sale');
+  ok(st.docs['shops/shopa/customerAccounts/k1'].balance === 30 && st.docs['shops/shopa/customerAccounts/k1'].lastEntry === 'c_' + csid, 'customer debt 20 -> 30 with lastEntry marker');
+  ok(st.docs['shops/shopa/products/p1'].qty === 4 && st.docs['shops/shopa/products/p1'].lastSale === csid, 'stock deducted immediately on a credit sale (5 -> 4)');
+  // the manager disables credit -> blocked in the UI at once, nothing written even if the UI is forced
+  await setP({ credit: false });
+  ok(JSON.stringify(await optsOf()) === JSON.stringify(['cash']), 'disabling credit removes it immediately');
+  await p.click('.prod >> text=رز'); await p.evaluate(() => { payMode = 'credit'; payCid = 'k1'; }); const nW = (await store(p)).docs; const wBefore = await p.evaluate(() => window.__store.writes.length);
+  await p.evaluate(() => { $('pay').disabled = false; }); await p.click('#pay'); await p.waitForTimeout(200);
+  ok((await p.$eval('#toast', e => e.textContent)).includes('ليست لديك صلاحية') && (await p.evaluate(() => window.__store.writes.length)) === wBefore, 'forcing a credit sale after revocation is blocked by the UI and writes nothing');
+  ok(!(await p.$$eval('#tabsbar button', b => b.map(x => x.textContent))).includes('العملاء'), 'customers tab disappears after revocation');
+  await p.click('#clr');
+  // reports permission without profits: totals visible, cost/profit hidden and never read
+  await setP({ reports: true });
+  ok((await p.$$eval('#tabsbar button', b => b.map(x => x.textContent))).includes('التقارير'), 'reports tab appears with the reports permission');
+  await p.click('#tabsbar button >> text=التقارير'); await p.waitForTimeout(250);
+  ok(await p.$eval('#rep', e => e.classList.contains('nopf')) && await p.$$eval('#rep .pf', els => els.every(e => getComputedStyle(e).display === 'none')), 'reports without profits: cost & profit elements are hidden');
+  ok((await store(p)).reads.filter(r => r.as === E('cas1', 'shopa')).every(r => !/costHistory|saleCosts/.test(r.p)), 'cashier without profits never read costHistory/saleCosts');
+  await setP({ reports: true, profits: true }); await p.waitForTimeout(150);
+  ok(!(await p.$eval('#rep', e => e.classList.contains('nopf'))), 'enabling profits reveals cost/profit immediately');
+  ok(p.errs.length === 0, 'no JS errors (cashier permissions): ' + p.errs.join('|'));
+
+  // 8) manager: permissions page (one permission per change, with audit), customers page, payments
+  await p.click('#out'); await login(p, 'shopa', 'mgra', 'mgrpass12');
+  ok((await p.$$eval('#tabsbar button', b => b.map(x => x.textContent))).includes('الصلاحيات'), 'manager has the permissions tab');
+  await p.click('#tabsbar button >> text=الصلاحيات'); await p.waitForTimeout(250);
+  ok((await p.$$('#plist .inv-card')).length >= 2 && (await p.$$('#plist input[data-k]')).length % 8 === 0, 'permissions page lists each cashier with 8 independent switches');
+  const card = p.locator('#plist .inv-card', { hasText: 'cas1' });
+  await card.locator('input[data-k="credit"]').check(); await p.waitForTimeout(250);
+  st = await store(p); ok(st.docs['shops/shopa/perms/casA1'].credit === true && st.docs['shops/shopa/perms/casNew'].credit === false, 'toggle changes ONLY that cashier / that permission');
+  const pa = Object.values(st.docs).find(v => v.kind === 'perm-change');
+  ok(pa && pa.target === 'casA1' && pa.detail.perm === 'credit' && pa.detail.from === false && pa.detail.to === true && pa.by === 'MGRA', 'audit: manager, cashier, permission, old/new value');
+  ok(st.docs['shops/shopa/perms/casA1'].lastAudit && st.docs['shops/shopa/audit/' + st.docs['shops/shopa/perms/casA1'].lastAudit].kind === 'perm-change', 'perms doc points at its audit entry (rule contract)');
+  // new cashier gets a least-privilege perms doc
+  await p.click('#tabsbar button >> text=الحسابات'); await p.fill('#anm', 'علي'); await p.fill('#aun', 'ali2'); await p.fill('#apw', 'Temp12345'); await p.click('#aadd'); await p.waitForTimeout(400);
+  const nid = (await store(p)).docs; const nuid = Object.keys(nid).find(k => k.startsWith('shops/shopa/members/') && nid[k].username === 'ali2');
+  const np2 = nuid && nid['shops/shopa/perms/' + nuid.split('/').pop()];
+  ok(np2 && np2.cash === true && ['credit', 'customersEdit', 'customersView', 'payments', 'profits', 'reports', 'closeAccount'].every(k => np2[k] === false), 'new cashier is created with only the cash permission');
+  // customers + partial payment
+  await p.click('#tabsbar button >> text=العملاء'); await p.waitForTimeout(250);
+  await p.fill('#cnm', 'عميل جديد'); await p.click('#cadd'); await p.waitForTimeout(300);
+  st = await store(p); const nc = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/shopa/customers/') && v.name === 'عميل جديد');
+  ok(nc && nc[1].creditEnabled === false && st.docs['shops/shopa/customerAccounts/' + nc[0].split('/').pop()].balance === 0, 'new customer: credit disabled by default, zero balance');
+  p.once('dialog', d => d.accept('5')); await p.locator('#clist .inv-card', { hasText: 'أبو سعد' }).locator('button', { hasText: 'تسجيل دفعة' }).click(); await p.waitForTimeout(300);
+  st = await store(p); const pay = Object.entries(st.docs).find(([k]) => k.startsWith('shops/shopa/payments/'));
+  ok(pay && pay[1].amount === 5 && pay[1].cid === 'k1' && st.docs['shops/shopa/customerAccounts/k1'].balance === 25 && st.docs['shops/shopa/ledger/p_' + pay[0].split('/').pop()].type === 'payment', 'partial payment: payment doc + ledger + balance 30 -> 25');
+  p.once('dialog', d => d.accept('999')); await p.locator('#clist .inv-card', { hasText: 'أبو سعد' }).locator('button', { hasText: 'تسجيل دفعة' }).click(); await p.waitForTimeout(200);
+  ok((await store(p)).docs['shops/shopa/customerAccounts/k1'].balance === 25, 'overpayment refused by the UI');
+  ok(p.errs.length === 0, 'no JS errors (manager customers/permissions): ' + p.errs.join('|'));
+
 
   await br.close(); srv.close(); console.log(fails ? `\n${fails} FAILED` : '\nALL UI SMOKE CHECKS PASSED'); process.exit(fails ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(2); });

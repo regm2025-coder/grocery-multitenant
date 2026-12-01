@@ -29,6 +29,10 @@ h1{font-size:22px;margin:0;font-weight:800}
 button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--hi);outline-offset:2px}
 .grid{display:grid;grid-template-columns:1fr;gap:14px}
 @media(min-width:760px){.grid{grid-template-columns:1.5fr 1fr}}
+.prow{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid var(--line)}
+.prow input{width:22px;height:22px;accent-color:var(--hi);flex:none}
+.nopf .pf{display:none}
+.debt{color:#b45309;font-weight:700}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px}
 h2{font-size:17px;margin:0 0 10px}
 .prods{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px}
@@ -131,6 +135,11 @@ tfoot td{font-weight:800}
     <h2>الفاتورة</h2>
     <div id="cart"></div>
     <div class="total"><span>المجموع</span><span id="sum">0</span></div>
+    <div id="payrow" class="stack hide" style="margin:8px 0">
+      <label>طريقة الدفع<select id="paym"></select></label>
+      <label id="custrow" class="hide">العميل (الآجل)<select id="custsel"></select></label>
+    </div>
+    <p class="hint hide" id="nopay">ليست لديك صلاحية البيع. راجع المدير.</p>
     <button class="btn" id="pay" disabled>تم البيع</button>
     <button class="ghost" id="clr" style="width:100%;margin-top:8px">إلغاء الفاتورة</button>
   </div>
@@ -162,13 +171,13 @@ tfoot td{font-weight:800}
   <p class="range" id="rg"></p>
   <div class="stats">
     <div class="stat big"><small>إجمالي المبيعات</small><div id="rt">0</div></div>
-    <div class="stat"><small>إجمالي التكلفة</small><div id="rk">0</div></div>
-    <div class="stat"><small>الفائدة (الربح)</small><div id="rf" class="profit">0</div></div>
+    <div class="stat pf"><small>إجمالي التكلفة</small><div id="rk">0</div></div>
+    <div class="stat pf"><small>الفائدة (الربح)</small><div id="rf" class="profit">0</div></div>
     <div class="stat"><small>عدد الفواتير</small><div id="rcnt">0</div></div>
     <div class="stat"><small>المرتجعات (مخصومة)</small><div id="rret">0</div></div>
   </div>
   <p class="hint hide" id="rwarn"></p>
-  <div class="scroll"><table><thead><tr><th>الصنف</th><th>المباع</th><th>المبيعات</th><th>الفائدة</th><th>المتبقي</th></tr></thead><tbody id="rb"></tbody><tfoot id="rfoot"></tfoot></table></div>
+  <div class="scroll"><table><thead><tr><th>الصنف</th><th>المباع</th><th>المبيعات</th><th class="pf">الفائدة</th><th>المتبقي</th></tr></thead><tbody id="rb"></tbody><tfoot id="rfoot"></tfoot></table></div>
   <div class="empty hide" id="re">ما فيه مبيعات في هذه الفترة</div>
 </section>
 
@@ -203,6 +212,26 @@ tfoot td{font-weight:800}
   <p class="hint">سيُطلب من الموظف تغيير كلمة المرور عند أول دخول. سلّمه رمز المحل واسم المستخدم وكلمة المرور المؤقتة مباشرة، لا تُرسلها في مكان عام.</p>
   <h2 style="margin-top:14px">الحسابات</h2>
   <div id="alist"></div>
+</section>
+
+<section id="cust" class="panel hide">
+  <h2>العملاء والديون</h2>
+  <div id="custadd" class="two hide">
+    <label>اسم العميل<input type="text" id="cnm"></label>
+    <label>الهاتف (اختياري)<input type="text" id="cph" dir="ltr"></label>
+    <button class="btn" id="cadd" style="align-self:end;font-size:16px">إضافة عميل</button>
+  </div>
+  <div class="stats" id="cstats"><div class="stat big"><small>إجمالي الديون</small><div id="cdebt" class="debt">0</div></div></div>
+  <div id="clist"></div>
+  <div class="empty hide" id="ce">لا يوجد عملاء</div>
+  <div id="cled" class="hide" style="margin-top:12px"><h2 id="cledt"></h2><div id="cledl"></div></div>
+</section>
+
+<section id="perm" class="panel hide">
+  <h2>صلاحيات الموظفين</h2>
+  <p class="hint">كل موظف مستقل عن غيره. يسري أي تغيير فورًا دون تسجيل خروج، ويُسجَّل في السجل (من غيّر، أي موظف، أي صلاحية، القيمة القديمة والجديدة).</p>
+  <div id="plist"></div>
+  <div class="empty hide" id="pe">لا يوجد موظفون. أضف كاشيرًا من تبويب الحسابات</div>
 </section>
 
 <section id="shops" class="panel hide">
@@ -299,7 +328,7 @@ function drawCart(){
     pl.onclick=()=>{if(cart[id]>=stockOf(p)){toast('المخزون ما يكفي');return}cart[id]++;drawCart()};
     box.appendChild(r);
   });
-  $('sum').textContent=fmt(sum);$('pay').disabled=!sum||busy;
+  $('sum').textContent=fmt(sum);$('pay').disabled=!sum||busy||!payMode||!can(payMode)||(payMode==='credit'&&!payCid);
 }
 /* ---------- البيع ----------
  * كل فاتورة = وثيقة sales (مع الإجمالي) + وثيقة حركة مخزون لكل بند + خصم qty لكل صنف، في دفعة ذرّية واحدة.
@@ -307,6 +336,41 @@ function drawCart(){
  * ولا ينزل المخزون تحت الصفر، ولا يمكن إعادة استخدام رقم فاتورة. حد الفاتورة 6 بنود (قيد القواعد المجانية).
  * رقم الفاتورة يُولَّد ويُحفظ محليًا قبل الإرسال، فإعادة الإرسال بعد انقطاع لا تخصم مرتين. */
 const MAX_LINES=6;
+/* ---------- الصلاحيات (الكاشير): تُقرأ من perms/<uid> بمستمع حي، فتسري فورًا. الفرض الحقيقي في قواعد Firestore ---------- */
+let perms={},custs=[],costUnsub=null,custUnsub=null,payMode='cash',payCid='';
+const PERMS=[['cash','بيع نقدي'],['credit','بيع آجل (دين)'],['customersEdit','إضافة وتعديل العملاء'],['customersView','عرض حسابات العملاء والديون'],['payments','تسجيل دفعات العملاء'],['profits','عرض الأرباح والتكلفة'],['reports','عرض التقارير المالية'],['closeAccount','إغلاق حساب العميل']];
+const can=k=>role==='manager'||(role==='cashier'&&perms[k]===true);
+const custReadable=()=>can('customersView')||can('customersEdit')||can('credit')||can('payments');
+function drawPaySel(){
+  const sel=$('paym');if(!sel)return;
+  const modes=[];if(can('cash'))modes.push(['cash','نقدي']);if(can('credit'))modes.push(['credit','آجل (دين)']);
+  sel.innerHTML='';modes.forEach(([v,t])=>{const o=document.createElement('option');o.value=v;o.textContent=t;sel.appendChild(o)});
+  if(!modes.some(m=>m[0]===payMode))payMode=modes.length?modes[0][0]:'';
+  sel.value=payMode;
+  $('payrow').classList.toggle('hide',!modes.length);
+  $('nopay').classList.toggle('hide',modes.length>0);
+  const cs=$('custsel'),ok=payMode==='credit';$('custrow').classList.toggle('hide',!ok);
+  cs.innerHTML='<option value="">— اختر العميل —</option>';
+  custs.filter(c=>c.creditEnabled&&!c.closed).forEach(c=>{const o=document.createElement('option');o.value=c.id;o.textContent=c.name;cs.appendChild(o)});
+  if(!custs.some(c=>c.id===payCid&&c.creditEnabled&&!c.closed))payCid='';cs.value=payCid;
+  $('pay').textContent=payMode==='credit'?'تسجيل البيع آجل':'تم البيع';
+  drawCart();
+}
+$('paym').onchange=()=>{payMode=$('paym').value;drawPaySel()};
+$('custsel').onchange=()=>{payCid=$('custsel').value;drawCart()};
+function afterPerms(){          // يُستدعى عند أي تغيّر في الصلاحيات (للكاشير) — بلا تسجيل خروج
+  buildTabs();
+  if(!TABS_NOW().some(t=>t[0]===tabNo))tab('sell');
+  syncListeners();drawPaySel();
+  if(tabNo==='cust')loadCust();if(tabNo==='rep')loadRep();
+}
+function syncListeners(){
+  const wantCost=role==='manager'||can('profits'),wantCust=role==='manager'||custReadable();
+  if(wantCost&&!costUnsub){costUnsub=fs.collection(sp('costHistory')).onSnapshot(s=>{costs={};s.docs.map(d=>d.data()).sort((a,b)=>ms(a.t)-ms(b.t)).forEach(x=>{(costs[x.pid]=costs[x.pid]||{history:[]}).history.push({from:x.t,cost:x.cost})});refresh()},()=>{});unsubs.push(()=>{if(costUnsub)costUnsub()})}
+  if(!wantCost&&costUnsub){costUnsub();costUnsub=null;costs={}}
+  if(wantCust&&!custUnsub){custUnsub=fs.collection(sp('customers')).onSnapshot(s=>{custs=s.docs.map(d=>({id:d.id,...d.data()}));drawPaySel();if(tabNo==='cust')loadCust()},()=>{});unsubs.push(()=>{if(custUnsub)custUnsub()})}
+  if(!wantCust&&custUnsub){custUnsub();custUnsub=null;custs=[]}
+}
 const pendKey=()=>'pend_'+shop+'_'+uid;
 const pend=()=>load(pendKey(),[]);const setPend=a=>save(pendKey(),a);
 const withTimeout=(p,t)=>Promise.race([p,new Promise((_,r)=>setTimeout(()=>r({code:'timeout'}),t))]);
@@ -314,7 +378,12 @@ const sumLines=ls=>{let t=0;ls.forEach(l=>{t+=l.p*l.q});return t};      // نف�
 const NET_ERR=['timeout','unavailable','deadline-exceeded','aborted','internal','resource-exhausted','cancelled'];
 async function sendSale(rec){
   const b=fs.batch();
-  b.set(fs.doc(sp('sales/'+rec.id)),{t:F.serverTimestamp(),uid,by:me.displayName,items:rec.items,n:rec.items.length,total:rec.total});
+  const credit=rec.pay==='credit';
+  b.set(fs.doc(sp('sales/'+rec.id)),{t:F.serverTimestamp(),uid,by:me.displayName,items:rec.items,n:rec.items.length,total:rec.total,pay:credit?'credit':'cash',...(credit?{cid:rec.cid}:{})});
+  if(credit){   // الدين يُسجَّل في نفس الدفعة الذرّية: خصم المخزون + الفاتورة + قيد دفتر + رصيد العميل
+    b.set(fs.doc(sp('ledger/c_'+rec.id)),{cid:rec.cid,type:'credit',amount:rec.total,ref:rec.id,by:me.displayName,uid,t:F.serverTimestamp()});
+    b.update(fs.doc(sp('customerAccounts/'+rec.cid)),{balance:F.increment(rec.total),lastEntry:'c_'+rec.id});
+  }
   rec.items.forEach((l,i)=>{
     b.set(fs.doc(sp('stockMoves/'+rec.id+'_'+l.pid)),{pid:l.pid,name:l.n,delta:-l.q,reason:'sale',ref:rec.id,line:i,by:me.displayName,uid,t:F.serverTimestamp()});
     b.update(fs.doc(sp('products/'+l.pid)),{qty:F.increment(-l.q),lastSale:rec.id,lastLine:i});
@@ -355,13 +424,15 @@ window.addEventListener('online',()=>flush());
 $('pendb').onclick=()=>flush();
 $('pay').onclick=async()=>{
   if(busy)return;
+  if(!payMode||!can(payMode)){toast('ليست لديك صلاحية هذا النوع من البيع');return}
+  if(payMode==='credit'&&!payCid){toast('اختر العميل للبيع الآجل');return}
   const lines=[];
   for(const id of Object.keys(cart)){const p=prods.find(x=>x.id===id);if(!p)continue;
     if(cart[id]>stockOf(p)){toast('المخزون ما يكفي: '+p.name);return}
     lines.push({pid:p.id,n:p.name,p:p.price,q:cart[id]})}
   if(!lines.length)return;
   const recs=[];for(let i=0;i<lines.length;i+=MAX_LINES){const items=lines.slice(i,i+MAX_LINES);
-    recs.push({id:fs.collection(sp('sales')).doc().id,items,total:sumLines(items)})}
+    recs.push({id:fs.collection(sp('sales')).doc().id,items,total:sumLines(items),pay:payMode,...(payMode==='credit'?{cid:payCid}:{})})}
   if(recs.length>1)toast('الفاتورة أكثر من '+MAX_LINES+' بنود، ستُسجَّل على '+recs.length+' فواتير');
   setPend(pend().concat(recs));       // يُحفظ قبل الإرسال
   cart={};busy=true;drawCart();drawPend();
@@ -474,7 +545,7 @@ async function loadRep(){
       fs.collection(sp('returns')).where('t','>=',lo).where('t','<',hi).orderBy('t').get()]);
     if(seq!==repSeq)return;
     repSales=q.docs.map(d=>({id:d.id,...d.data()}));repRets=rq.docs.map(d=>({id:d.id,...d.data()}));
-    const leg=repSales.filter(x=>x.legacy&&!(x.id in legacyCost));
+    const leg=can('profits')?repSales.filter(x=>x.legacy&&!(x.id in legacyCost)):[];
     for(let i=0;i<leg.length;i+=20){
       const part=await Promise.all(leg.slice(i,i+20).map(x=>fs.doc(sp('saleCosts/'+x.id)).get()));
       part.forEach((d,j)=>{legacyCost[leg[i+j].id]=d.exists?d.data().items:{}});
@@ -500,14 +571,15 @@ function drawRep(){
       a.q+=i.q;a.m+=i.q*i.p;a.k+=k;T+=i.q*i.p;C+=k;Q+=i.q});if(used)inv++});
   if(selI==='*'&&selB==='*')repRets.forEach(r=>{R+=r.amount;RC+=(costAt(r.pid,ms(r.t))||0)*r.q});
   $('rt').textContent=fmt(T-R);$('rk').textContent=fmt(C-RC);$('rf').textContent=fmt((T-R)-(C-RC));$('rcnt').textContent=inv;$('rret').textContent=fmt(R);
-  $('rwarn').classList.toggle('hide',!unknown);$('rwarn').textContent=unknown?('تنبيه: '+unknown+' بند بلا تكلفة مسجلة، حُسبت بصفر.'):'';
+  $('rep').classList.toggle('nopf',!can('profits'));
+  $('rwarn').classList.toggle('hide',!unknown||!can('profits'));$('rwarn').textContent=unknown?('تنبيه: '+unknown+' بند بلا تكلفة مسجلة، حُسبت بصفر.'):'';
   const rows=Object.entries(agg).sort((a,b)=>b[1].q-a[1].q);$('rb').innerHTML='';
   rows.forEach(([n,a])=>{
     const p=prods.find(x=>x.id===a.pid);const tr=document.createElement('tr');
-    tr.innerHTML='<td></td><td>'+a.q+'</td><td>'+fmt(a.m)+'</td><td class="profit">'+fmt(a.m-a.k)+'</td><td>'+(p?stockOf(p):'-')+'</td>';
+    tr.innerHTML='<td></td><td>'+a.q+'</td><td>'+fmt(a.m)+'</td><td class="profit pf">'+fmt(a.m-a.k)+'</td><td>'+(p?stockOf(p):'-')+'</td>';
     tr.firstChild.textContent=n;if(p&&stockOf(p)<=5)tr.lastChild.classList.add('low');$('rb').appendChild(tr);
   });
-  $('rfoot').innerHTML=rows.length>1?'<tr><td>المجموع (قبل المرتجعات)</td><td>'+Q+'</td><td>'+fmt(T)+'</td><td class="profit">'+fmt(T-C)+'</td><td></td></tr>':'';
+  $('rfoot').innerHTML=rows.length>1?'<tr><td>المجموع (قبل المرتجعات)</td><td>'+Q+'</td><td>'+fmt(T)+'</td><td class="profit pf">'+fmt(T-C)+'</td><td></td></tr>':'';
   $('re').classList.toggle('hide',rows.length>0);
 }
 ['per','day'].forEach(i=>$(i).onchange=loadRep);['item','by'].forEach(i=>$(i).onchange=drawRep);
@@ -598,6 +670,7 @@ $('aadd').onclick=async()=>{
     const a=newAuditId(),b=fs.batch();
     b.set(fs.doc(sp('audit/'+a)),auditDoc('member-create',id,{username:un,displayName:nm,role:'cashier'}));
     b.set(fs.doc(sp('members/'+id)),{...memberDoc(shop,un,nm,'cashier'),lastAudit:a});
+    b.set(fs.doc(sp('perms/'+id)),{cash:true,credit:false,customersEdit:false,customersView:false,payments:false,profits:false,reports:false,closeAccount:false});   // أقل صلاحية افتراضيًا
     await b.commit();
     ['anm','aun','apw'].forEach(i=>$(i).value='');toast('تم إنشاء الحساب ✓');loadAcc();
   }catch(e){toast(e&&e.code==='auth/weak-password'?'كلمة المرور ضعيفة':e&&e.code==='auth/operation-not-allowed'?'فعّل Email/Password في Firebase':'تعذر إنشاء الحساب (قد يكون الاسم مستخدمًا)')}
@@ -628,6 +701,104 @@ async function loadAcc(){
       box.appendChild(d);
     });
   }catch(e){fail(e)}
+}
+
+/* ---------- صفحة صلاحيات الموظفين (المدير فقط) ---------- */
+async function permChange(m,k,from,to){   // صلاحية واحدة + وثيقة تدقيق (من/إلى) في دفعة واحدة، تفرضها القواعد
+  const a=newAuditId(),b=fs.batch();
+  b.set(fs.doc(sp('audit/'+a)),auditDoc('perm-change',m,{perm:k,from,to}));
+  b.update(fs.doc(sp('perms/'+m)),{[k]:to,lastAudit:a});
+  await b.commit();
+}
+async function loadPerm(){
+  if(role!=='manager')return;
+  try{
+    const [mq,pq]=await Promise.all([fs.collection(sp('members')).get(),fs.collection(sp('perms')).get()]);
+    const pm={};pq.docs.forEach(d=>{pm[d.id]=d.data()});
+    const cs=mq.docs.map(d=>({id:d.id,...d.data()})).filter(x=>x.role==='cashier').sort((a,b)=>a.username.localeCompare(b.username));
+    const box=$('plist');box.innerHTML='';$('pe').classList.toggle('hide',cs.length>0);
+    cs.forEach(m=>{
+      const cur=pm[m.id],d=document.createElement('div');d.className='inv-card';
+      d.innerHTML='<div class="h"><span></span><span class="pill"></span></div><small dir="ltr"></small><div class="pl"></div>';
+      d.querySelector('.h span').textContent=m.displayName;const pl=d.querySelector('.pill');pl.textContent=m.active?'نشط':'معطّل';pl.classList.toggle('off',!m.active);
+      d.querySelector('small').textContent=m.username;
+      const body=d.querySelector('.pl');
+      if(!cur){body.textContent='لا توجد وثيقة صلاحيات لهذا الحساب (حساب قديم): لا يملك أي صلاحية.';box.appendChild(d);return}
+      PERMS.forEach(([k,t])=>{
+        const row=document.createElement('label');row.className='prow';row.innerHTML='<span></span><input type="checkbox" data-k="'+k+'">';
+        row.firstChild.textContent=t;const cb=row.lastChild;cb.checked=cur[k]===true;
+        cb.onchange=async()=>{cb.disabled=true;const to=cb.checked;
+          try{await permChange(m.id,k,!to,to);toast('تم حفظ الصلاحية ✓')}catch(e){cb.checked=!to;fail(e)}
+          cb.disabled=false};
+        body.appendChild(row);
+      });
+      box.appendChild(d);
+    });
+  }catch(e){fail(e)}
+}
+
+/* ---------- العملاء والديون والدفعات ---------- */
+let accts={};
+async function loadCust(){
+  $('custadd').classList.toggle('hide',!can('customersEdit'));
+  const showBal=can('customersView');$('cstats').classList.toggle('hide',!showBal);
+  try{
+    if(showBal){const q=await fs.collection(sp('customerAccounts')).get();accts={};q.docs.forEach(d=>{accts[d.id]=d.data()})}
+    else accts={};
+    drawCust();
+  }catch(e){fail(e)}
+}
+function drawCust(){
+  const box=$('clist');box.innerHTML='';let debt=0;
+  const list=custs.slice().sort((a,b)=>a.name.localeCompare(b.name));
+  $('ce').classList.toggle('hide',list.length>0);
+  list.forEach(c=>{
+    const bal=(accts[c.id]||{}).balance;if(typeof bal==='number')debt+=bal;
+    const d=document.createElement('div');d.className='inv-card';
+    d.innerHTML='<div class="h"><span></span><span class="pill"></span></div><small></small><div class="act" style="margin-top:6px"></div>';
+    d.querySelector('.h span').textContent=c.name;
+    const pl=d.querySelector('.pill');pl.textContent=c.closed?'مغلق':(c.creditEnabled?'آجل مفعّل':'آجل معطّل');pl.classList.toggle('off',c.closed||!c.creditEnabled);
+    d.querySelector('small').textContent=(c.phone||'')+(typeof bal==='number'?(c.phone?' · ':'')+'الدين: '+fmt(bal):'');
+    const act=d.querySelector('.act');
+    const btn=(t,f)=>{const b=document.createElement('button');b.className='ghost';b.style.marginInlineEnd='6px';b.textContent=t;b.onclick=()=>f().catch(fail);act.appendChild(b)};
+    if(can('customersView'))btn('كشف الحساب',()=>showLedger(c));
+    if(can('payments')&&!c.closed&&bal>0)btn('تسجيل دفعة',()=>payFor(c,bal));
+    if(can('customersEdit')&&!c.closed)btn('تعديل',async()=>{const v=prompt('اسم العميل',c.name);if(v&&v.trim()){await fs.doc(sp('customers/'+c.id)).update({name:v.trim(),updatedAt:F.serverTimestamp()});toast('تم الحفظ ✓')}});
+    if(role==='manager'&&!c.closed)btn(c.creditEnabled?'منع الآجل':'السماح بالآجل',async()=>{await fs.doc(sp('customers/'+c.id)).update({creditEnabled:!c.creditEnabled,updatedAt:F.serverTimestamp()});toast('تم ✓')});
+    if(can('closeAccount')&&!c.closed&&bal===0)btn('إغلاق الحساب',async()=>{await fs.doc(sp('customers/'+c.id)).update({closed:true,updatedAt:F.serverTimestamp()});toast('أُغلق الحساب ✓')});
+    if(role==='manager'&&c.closed)btn('إعادة فتح',async()=>{await fs.doc(sp('customers/'+c.id)).update({closed:false,updatedAt:F.serverTimestamp()});toast('تم ✓')});
+    box.appendChild(d);
+  });
+  $('cdebt').textContent=fmt(debt);
+}
+$('cadd').onclick=async()=>{
+  const nm=$('cnm').value.trim(),ph=$('cph').value.trim();
+  if(!nm){toast('اكتب اسم العميل');return}
+  const id=fs.collection(sp('customers')).doc().id,b=fs.batch();
+  b.set(fs.doc(sp('customers/'+id)),{name:nm,...(ph?{phone:ph}:{}),creditEnabled:false,closed:false,updatedAt:F.serverTimestamp(),createdAt:F.serverTimestamp()});
+  b.set(fs.doc(sp('customerAccounts/'+id)),{balance:0});
+  try{await b.commit();$('cnm').value='';$('cph').value='';toast('تمت إضافة العميل. الآجل معطّل حتى يفعّله المدير');loadCust()}catch(e){fail(e)}
+};
+async function payFor(c,bal){   // دفعة جزئية أو كاملة: وثيقة دفعة + قيد دفتر + خفض الرصيد في دفعة واحدة (غير قابلة للتعديل أو الحذف)
+  const v=prompt('مبلغ الدفعة (الدين الحالي '+fmt(bal)+')','');if(v===null)return;
+  const amt=Number(v);if(!(amt>0)||amt>bal){toast('مبلغ غير صالح (أكبر من صفر ولا يتجاوز الدين)');return}
+  const pid=fs.collection(sp('payments')).doc().id,b=fs.batch();
+  b.set(fs.doc(sp('payments/'+pid)),{cid:c.id,amount:amt,by:me.displayName,uid,t:F.serverTimestamp()});
+  b.set(fs.doc(sp('ledger/p_'+pid)),{cid:c.id,type:'payment',amount:amt,ref:pid,by:me.displayName,uid,t:F.serverTimestamp()});
+  b.update(fs.doc(sp('customerAccounts/'+c.id)),{balance:F.increment(-amt),lastEntry:'p_'+pid});
+  await b.commit();toast('سُجّلت الدفعة ✓');loadCust();
+}
+async function showLedger(c){
+  const q=await fs.collection(sp('ledger')).where('cid','==',c.id).get();
+  const rows=q.docs.map(d=>d.data()).sort((a,b)=>ms(a.t)-ms(b.t));
+  $('cled').classList.remove('hide');$('cledt').textContent='كشف حساب: '+c.name;
+  const box=$('cledl');box.innerHTML='';
+  rows.forEach(x=>{const d=document.createElement('div');d.className='inv-card';
+    d.innerHTML='<div class="h"><span></span><span></span></div><small></small>';
+    d.querySelectorAll('span')[0].textContent=x.type==='credit'?'بيع آجل':'دفعة';
+    d.querySelectorAll('span')[1].textContent=(x.type==='credit'?'+':'−')+fmt(x.amount);
+    d.querySelector('small').textContent=new Date(ms(x.t)).toLocaleString('ar')+' · '+(x.by||'');box.appendChild(d)});
+  if(!rows.length)box.innerHTML='<div class="empty">لا توجد حركات</div>';
 }
 
 /* ---------- المدير العام: المحلات ---------- */
@@ -686,22 +857,29 @@ $('pscan').onclick=()=>openScan(c=>{$('pcode').value=String(c).trim();beep(true)
 $('codein').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();handleCode($('codein').value);$('codein').value=''}});
 
 /* ---------- التبويبات حسب الدور ---------- */
-const TABS={manager:[['sell','البيع'],['inv','المخزون'],['rep','التقارير'],['ret','المرتجعات'],['log','السجل'],['acc','الحسابات']],cashier:[['sell','البيع'],['mine','فواتيري']],root:[['shops','المحلات']]};
+function TABS_NOW(){
+  if(role==='manager')return [['sell','البيع'],['inv','المخزون'],['rep','التقارير'],['ret','المرتجعات'],['cust','العملاء'],['perm','الصلاحيات'],['log','السجل'],['acc','الحسابات']];
+  if(role==='cashier'){const t=[['sell','البيع'],['mine','فواتيري']];if(can('reports'))t.push(['rep','التقارير']);if(custReadable())t.push(['cust','العملاء']);return t}
+  return [['shops','المحلات']];
+}
 function buildTabs(){
   const bar=$('tabsbar');bar.innerHTML='';
-  TABS[role].forEach(([id,t])=>{const b=document.createElement('button');b.textContent=t;b.dataset.t=id;b.onclick=()=>tab(id);bar.appendChild(b)});
-  bar.classList.toggle('hide',TABS[role].length<2&&role!=='root'&&false);
+  TABS_NOW().forEach(([id,t])=>{const b=document.createElement('button');b.textContent=t;b.dataset.t=id;b.onclick=()=>tab(id);bar.appendChild(b)});
+  [...bar.children].forEach(b=>b.classList.toggle('on',b.dataset.t===tabNo));
+  
   bar.classList.remove('hide');
 }
 function tab(id){
   tabNo=id;
-  ['sell','inv','rep','mine','ret','log','acc','shops'].forEach(s=>$(s).classList.toggle('hide',s!==id));
+  ['sell','inv','rep','mine','ret','log','acc','shops','cust','perm'].forEach(s=>$(s).classList.toggle('hide',s!==id));
   [...$('tabsbar').children].forEach(b=>b.classList.toggle('on',b.dataset.t===id));
   if(id==='rep'){if(!$('day').value)$('day').value=dayKey(Date.now());loadRep()}
   if(id==='ret'){if(!$('rday').value)$('rday').value=dayKey(Date.now());loadRet()}
   if(id==='log')loadLog();
   if(id==='mine'){if(!$('mday').value)$('mday').value=dayKey(Date.now());loadMine()}
   if(id==='acc')loadAcc();
+  if(id==='cust')loadCust();
+  if(id==='perm')loadPerm();
   if(id==='shops')loadShops();
   refresh();
 }
@@ -715,12 +893,12 @@ function refresh(){
 
 /* ---------- الدخول ---------- */
 function showGate(which){
-  ['sell','inv','rep','mine','ret','log','acc','shops'].forEach(id=>$(id).classList.add('hide'));
+  ['sell','inv','rep','mine','ret','log','acc','shops','cust','perm'].forEach(id=>$(id).classList.add('hide'));
   $('tabsbar').classList.add('hide');$('out').classList.add('hide');$('st').textContent='';
   $('gate').classList.remove('hide');
   ['setup','login','chg'].forEach(x=>$(x).classList.toggle('hide',x!==which));
 }
-function resetState(){unsubs.forEach(f=>f());unsubs=[];uid='';shop='';role='';me=null;prods=[];costs={};cart={};repSales=[];repRets=[];legacyCost={};busy=false;if($('pend'))$('pend').classList.add('hide')}
+function resetState(){unsubs.forEach(f=>f());unsubs=[];costUnsub=null;custUnsub=null;perms={};custs=[];accts={};payMode='cash';payCid='';uid='';shop='';role='';me=null;prods=[];costs={};cart={};repSales=[];repRets=[];legacyCost={};busy=false;if($('pend'))$('pend').classList.add('hide')}
 async function enter(u){
   // الإيميل المشتق: username@shopcode.pos.invalid
   const m=(u.email||'').match(/^([^@]+)@([^.]+(?:\.[^.]+)*)\.pos\.invalid$/);
@@ -744,9 +922,13 @@ async function enter(u){
   buildTabs();
   if(role!=='root'){
     unsubs.push(fs.collection(sp('products')).onSnapshot(s=>{prods=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>ms(a.updatedAt)-ms(b.updatedAt));refresh()},fail));
-    if(role==='manager')unsubs.push(fs.collection(sp('costHistory')).onSnapshot(s=>{costs={};s.docs.map(d=>d.data()).sort((a,b)=>ms(a.t)-ms(b.t)).forEach(x=>{(costs[x.pid]=costs[x.pid]||{history:[]}).history.push({from:x.t,cost:x.cost})});refresh()},fail));
+    if(role==='manager'){syncListeners();drawPaySel()}
+    else{   // الكاشير: مستمع حي لصلاحياته فقط، فيسري أي تغيير من المدير فورًا
+      perms={};let first=true;
+      unsubs.push(fs.doc(sp('perms/'+uid)).onSnapshot(d=>{perms=d.exists?d.data():{};if(first){first=false;buildTabs()}afterPerms()},()=>{perms={};afterPerms()}));
+    }
   }
-  tab(TABS[role][0][0]);drawPend();flush();
+  tab(TABS_NOW()[0][0]);drawPend();flush();
 }
 async function deny(msg){await auth.signOut().catch(()=>{});resetState();showGate('login');$('lerr').textContent=msg}
 function start(cfg){
