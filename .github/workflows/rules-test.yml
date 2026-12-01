@@ -13,20 +13,32 @@ jobs:
       - run: npm test
       - run: npx playwright install --with-deps chromium
       - run: npm run test:ui
-  # Static preview of the app (GitHub Pages) — only after ALL tests pass, only for this branch.
-  # Publishes static files only. It never touches Firebase: no rules, no data, no migration.
+  # Static preview (GitHub Pages) — runs only after ALL tests pass, only for this branch.
+  # Uploads an explicit allow-list of static UI files (no tests, no rules, no migration, no config/secrets).
+  # It never touches Firebase. PREREQUISITE (repo admin, one time; GITHUB_TOKEN cannot do this itself):
+  #   Settings > Pages > Source = "GitHub Actions", and Settings > Environments > github-pages >
+  #   Deployment branches: add feature/sales-inventory.
   preview:
     needs: rules
-    continue-on-error: true   # until the owner enables Pages (Settings > Pages > Source: GitHub Actions)
+    continue-on-error: true   # a missing Pages setup must not turn the TEST result red
     if: github.event_name == 'push' && github.ref == 'refs/heads/feature/sales-inventory'
     runs-on: ubuntu-latest
     permissions: { contents: read, pages: write, id-token: write }
     environment: { name: github-pages, url: "${{ steps.d.outputs.page_url }}" }
     steps:
       - uses: actions/checkout@v4
-      - run: mkdir site && cp index.html manifest.json sw.js icon-192.png icon-512.png site/
+      - name: Check Pages is enabled (clear message instead of a cryptic 403)
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}/pages")
+          echo "pages API status: $code"
+          if [ "$code" != "200" ]; then echo "::error::GitHub Pages is not enabled for this repo. A repo admin must set Settings > Pages > Source = GitHub Actions (GITHUB_TOKEN cannot enable it)."; exit 1; fi
+      - name: Stage static files only
+        run: |
+          mkdir site
+          cp index.html manifest.json sw.js icon-192.png icon-512.png site/
+          ls -la site
       - uses: actions/configure-pages@v5
-        with: { enablement: true }
       - uses: actions/upload-pages-artifact@v3
         with: { path: site }
       - id: d
