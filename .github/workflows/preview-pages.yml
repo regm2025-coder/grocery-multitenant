@@ -3,7 +3,7 @@
 name: preview-pages
 on:
   workflow_run:
-    workflows: ["rules-test"]
+    workflows: ["firestore-rules-tests"]
     types: [completed]
     branches: [feature/sales-inventory]
   workflow_dispatch:
