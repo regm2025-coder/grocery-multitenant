@@ -17,6 +17,7 @@ jobs:
   # Publishes static files only. It never touches Firebase: no rules, no data, no migration.
   preview:
     needs: rules
+    continue-on-error: true   # until the owner enables Pages (Settings > Pages > Source: GitHub Actions)
     if: github.event_name == 'push' && github.ref == 'refs/heads/feature/sales-inventory'
     runs-on: ubuntu-latest
     permissions: { contents: read, pages: write, id-token: write }
