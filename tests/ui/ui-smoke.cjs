@@ -237,7 +237,7 @@ const seed = () => {
   await p.evaluate(() => { window.__manual = true; });
   await p.locator('#clist .inv-card', { hasText: 'أبو سعد' }).locator('button', { hasText: 'تسجيل دفعة' }).click(); await p.waitForTimeout(400);
   ok(await p.$eval('.dlg', e => !!e.querySelector('.dlg-chip')), 'payment dialog is a custom modal with a "full payment" shortcut (no native prompt)');
-  await p.screenshot({ path: process.env.SHOT_DIR ? process.env.SHOT_DIR + '/dlg-pay.png' : '/dev/null' });
+  if (process.env.SHOT_DIR) await p.screenshot({ path: process.env.SHOT_DIR + '/dlg-pay.png' });
   await p.fill('.dlg input', '999'); await p.click('.dlg-ok'); await p.waitForTimeout(150);
   ok((await p.textContent('.dlg-e')).includes('لا يتجاوز الدين') && (await store(p)).docs['shops/shopa/customerAccounts/k1'].balance === 25, 'overpayment refused INSIDE the dialog (dialog stays open, nothing written)');
   await p.click('.dlg-chip'); ok((await p.inputValue('.dlg input')) === '25', 'full-payment chip fills the whole debt'); await p.keyboard.press('Escape'); await p.waitForTimeout(300);
