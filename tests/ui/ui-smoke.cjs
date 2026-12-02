@@ -30,6 +30,12 @@ const seed = () => {
   async function open() {
     const ctx = await br.newContext(); const page = await ctx.newPage();
     const S = seed(); await page.addInitScript(s => { window.__SEED = s; localStorage.setItem('fb_cfg', JSON.stringify({ apiKey: 'x', projectId: 'demo' })); }, S);
+    await page.addInitScript(() => {   // test robot for the custom dialog: answers by title; window.__manual = true leaves it open
+      setInterval(() => { const bg = document.querySelector('.dlg-bg:not([data-bot])'); if (!bg || window.__manual) return; bg.dataset.bot = 1;
+        setTimeout(() => { const t = bg.querySelector('h3').textContent, f = bg.querySelectorAll('input');
+          if (t === 'إرجاع صنف') f[1].value = 'تالف'; if (t === 'تسجيل دفعة') f[0].value = window.__payAmt;
+          bg.querySelector('.dlg-ok').click(); }, 120); }, 100);
+    });
     await page.route(/gstatic\.com/, r => r.fulfill({ contentType: 'text/javascript', body: /app-compat/.test(r.request().url()) ? shim : '' }));
     await page.route(/fonts\.googleapis\.com/, r => r.fulfill({ body: '' }));
     const errs = []; page.on('pageerror', e => errs.push(e.message)); page.errs = errs;
@@ -106,7 +112,6 @@ const seed = () => {
   const num = async id => +(await p.textContent(id)).replace(/,/g, '');
   ok(await num('#rt') === expT && await num('#rk') === expC && await num('#rf') === expT - expC && await num('#rret') === 0, `manager report: sales ${expT}, cost ${expC}, profit ${expT - expC} (cost from history)`);
   // ----- returns (manager): stock back up, ledger + audit + counter written, report nets the refund
-  p.on('dialog', d => d.accept(/الكمية/.test(d.message()) ? '1' : /سبب تعديل/.test(d.message()) ? '3' : /سبب الإرجاع/.test(d.message()) ? 'تالف' : ''));
   await p.click('#tabsbar button >> text=المرتجعات'); await p.waitForTimeout(400);
   const qBefore = (await store(p)).docs['shops/shopa/products/p1'].qty;
   await p.click('#rlist .inv-card:has-text("رز") button >> nth=0'); await p.waitForTimeout(500);
@@ -226,11 +231,18 @@ const seed = () => {
   await p.fill('#cnm', 'عميل جديد'); await p.click('#cadd'); await p.waitForTimeout(300);
   st = await store(p); const nc = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/shopa/customers/') && v.name === 'عميل جديد');
   ok(nc && nc[1].creditEnabled === false && st.docs['shops/shopa/customerAccounts/' + nc[0].split('/').pop()].balance === 0, 'new customer: credit disabled by default, zero balance');
-  p.once('dialog', d => d.accept('5')); await p.locator('#clist .inv-card', { hasText: 'أبو سعد' }).locator('button', { hasText: 'تسجيل دفعة' }).click(); await p.waitForTimeout(300);
+  await p.evaluate(() => { window.__payAmt = '5'; }); await p.locator('#clist .inv-card', { hasText: 'أبو سعد' }).locator('button', { hasText: 'تسجيل دفعة' }).click(); await p.waitForTimeout(300);
   st = await store(p); const pay = Object.entries(st.docs).find(([k]) => k.startsWith('shops/shopa/payments/'));
   ok(pay && pay[1].amount === 5 && pay[1].cid === 'k1' && st.docs['shops/shopa/customerAccounts/k1'].balance === 25 && st.docs['shops/shopa/ledger/p_' + pay[0].split('/').pop()].type === 'payment', 'partial payment: payment doc + ledger + balance 30 -> 25');
-  p.once('dialog', d => d.accept('999')); await p.locator('#clist .inv-card', { hasText: 'أبو سعد' }).locator('button', { hasText: 'تسجيل دفعة' }).click(); await p.waitForTimeout(200);
-  ok((await store(p)).docs['shops/shopa/customerAccounts/k1'].balance === 25, 'overpayment refused by the UI');
+  await p.evaluate(() => { window.__manual = true; });
+  await p.locator('#clist .inv-card', { hasText: 'أبو سعد' }).locator('button', { hasText: 'تسجيل دفعة' }).click(); await p.waitForTimeout(400);
+  ok(await p.$eval('.dlg', e => !!e.querySelector('.dlg-chip')), 'payment dialog is a custom modal with a "full payment" shortcut (no native prompt)');
+  await p.screenshot({ path: process.env.SHOT_DIR ? process.env.SHOT_DIR + '/dlg-pay.png' : '/dev/null' });
+  await p.fill('.dlg input', '999'); await p.click('.dlg-ok'); await p.waitForTimeout(150);
+  ok((await p.textContent('.dlg-e')).includes('لا يتجاوز الدين') && (await store(p)).docs['shops/shopa/customerAccounts/k1'].balance === 25, 'overpayment refused INSIDE the dialog (dialog stays open, nothing written)');
+  await p.click('.dlg-chip'); ok((await p.inputValue('.dlg input')) === '25', 'full-payment chip fills the whole debt'); await p.keyboard.press('Escape'); await p.waitForTimeout(300);
+  ok((await p.$$('.dlg-bg')).length === 0 && (await store(p)).docs['shops/shopa/customerAccounts/k1'].balance === 25, 'Escape cancels without writing');
+  await p.evaluate(() => { window.__manual = false; });
   ok(p.errs.length === 0, 'no JS errors (manager customers/permissions): ' + p.errs.join('|'));
 
 
