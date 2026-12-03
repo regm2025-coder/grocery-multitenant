@@ -953,8 +953,8 @@ async function loadActiveShift(){
   activeShift=null;
   if(role!=='cashier')return;
   try{
-    const a=await fs.doc(sp('activeShifts/'+uid)).get();
-    if(a.exists){const id=a.data().shiftId,d=await fs.doc(sp('shifts/'+id)).get();if(d.exists&&d.data().status==='open'){const q=await fs.collection(sp('sales')).where('uid','==',uid).get();const cashSales=q.docs.reduce((n,x)=>{const v=x.data();return n+(v.shiftId===id&&v.pay==='cash'?Number(v.total||0):0)},0);activeShift={id,...d.data(),cashSales};}}
+    const id=me&&me.activeShiftId;
+    if(id){const d=await fs.doc(sp('shifts/'+id)).get();if(d.exists&&d.data().status==='open'){const q=await fs.collection(sp('sales')).where('uid','==',uid).get();const cashSales=q.docs.reduce((n,x)=>{const v=x.data();return n+(v.shiftId===id&&v.pay==='cash'?Number(v.total||0):0)},0);activeShift={id,...d.data(),cashSales};}}
   }catch(e){activeShift=null;}
   drawCart();
 }
@@ -1001,8 +1001,8 @@ async function startShift(){
   try{
     const id=fs.collection(sp('shifts')).doc().id,b=fs.batch();
     b.set(fs.doc(sp('shifts/'+id)),{uid,by:me.displayName,openingCash:opening,cashSales:0,status:'open',openedAt:F.serverTimestamp()});
-    b.set(fs.doc(sp('activeShifts/'+uid)),{shiftId:id});
-    await b.commit();await loadActiveShift();await loadShifts();toast('بدأت الوردية. يمكنك البيع الآن');
+    b.update(fs.doc(sp('members/'+uid)),{activeShiftId:id});
+    await b.commit();me.activeShiftId=id;await loadActiveShift();await loadShifts();toast('بدأت الوردية. يمكنك البيع الآن');
   }catch(e){toast(e&&e.code==='permission-denied'?'لديك وردية مفتوحة بالفعل أو لا يسمح النظام ببدئها':'تعذر بدء الوردية، تحقق من الاتصال');}
 }
 async function closeShift(){
@@ -1016,8 +1016,8 @@ async function closeShift(){
     const cashSales=q.docs.reduce((n,d)=>{const v=d.data();return n+(v.shiftId===x.id&&v.pay==='cash'?Number(v.total||0):0)},0);
     const expected=Number(x.openingCash||0)+cashSales,b=fs.batch();
     b.update(fs.doc(sp('shifts/'+x.id)),{status:'closed',cashSales,actualCash:actual,expectedCash:expected,closedAt:F.serverTimestamp()});
-    b.delete(fs.doc(sp('activeShifts/'+uid)));
-    await b.commit();activeShift=null;drawCart();renderShiftPanel();await loadShifts();const d=actual-expected;toast('أُغلقت الوردية. الفرق: '+fmt(d)+(d>0?' زيادة':d<0?' عجز':' دون فرق'));
+    b.update(fs.doc(sp('members/'+uid)),{activeShiftId:null});
+    await b.commit();me.activeShiftId=null;activeShift=null;drawCart();renderShiftPanel();await loadShifts();const d=actual-expected;toast('أُغلقت الوردية. الفرق: '+fmt(d)+(d>0?' زيادة':d<0?' عجز':' دون فرق'));
   }catch(e){toast('تعذر إغلاق الوردية، حدّث الصفحة وأعد المحاولة');}
 }
 $('shiftStartBtn').onclick=startShift;
