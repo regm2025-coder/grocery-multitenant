@@ -431,7 +431,7 @@ async function settle(rec){
 let flushing=false;
 function drawPend(){const n=uid?pend().length:0;$('pend').classList.toggle('hide',!n);$('pendt').textContent=n?('بانتظار التأكيد: '+n+' فاتورة'):''}
 async function flush(){
-  if(flushing||!uid||role==='root')return;flushing=true;let ok=0,denied=0,wait=0;
+  if(flushing||!uid||role==='root'||(role==='cashier'&&!activeShift))return;flushing=true;let ok=0,denied=0,wait=0;
   try{
     for(const rec of pend().slice()){
       const r=await settle(rec);
@@ -924,6 +924,73 @@ $('camb').onclick=()=>openScan(c=>{handleCode(c);return true});
 $('pscan').onclick=()=>openScan(c=>{$('pcode').value=String(c).trim();beep(true);return false});
 $('codein').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();handleCode($('codein').value);$('codein').value=''}});
 
+async function loadActiveShift(){
+  activeShift=null;
+  if(role!=='cashier')return;
+  try{
+    const a=await fs.doc(sp('activeShifts/'+uid)).get();
+    if(a.exists){const id=a.data().shiftId,d=await fs.doc(sp('shifts/'+id)).get();if(d.exists&&d.data().status==='open')activeShift={id,...d.data()};}
+  }catch(e){activeShift=null;}
+  drawCart();
+}
+function renderShiftPanel(){
+  const cashier=role==='cashier';
+  $('shiftCashier').classList.toggle('hide',!cashier);
+  $('shiftManager').classList.toggle('hide',role!=='manager');
+  $('shiftStart').classList.toggle('hide',!cashier||!!activeShift);
+  $('shiftActive').classList.toggle('hide',!cashier||!activeShift);
+  if(activeShift){
+    const expected=Number(activeShift.openingCash||0)+Number(activeShift.cashSales||0);
+    $('shiftOpeningView').textContent=fmt(activeShift.openingCash||0);
+    $('shiftCashSales').textContent=fmt(activeShift.cashSales||0);
+    $('shiftExpected').textContent=fmt(expected);
+  }
+}
+async function loadShifts(){
+  renderShiftPanel();$('shiftHistory').innerHTML='';$('shiftEmpty').classList.add('hide');
+  try{
+    const q=role==='manager'?await fs.collection(sp('shifts')).get():await fs.collection(sp('shifts')).where('uid','==',uid).get();
+    const rows=q.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>ms(b.openedAt)-ms(a.openedAt));
+    if(!rows.length){$('shiftEmpty').classList.remove('hide');return;}
+    rows.forEach(x=>{
+      const box=document.createElement('div');box.className='inv-card';
+      const title=document.createElement('div');title.className='h';
+      const who=document.createElement('span');who.textContent=(x.by||'كاشير')+' — '+(x.status==='open'?'مفتوحة':'مغلقة');
+      const date=document.createElement('small');date.textContent=x.openedAt&&x.openedAt.toDate?x.openedAt.toDate().toLocaleString('ar-YE'):'';
+      title.append(who,date);box.appendChild(title);
+      const expected=Number(x.openingCash||0)+Number(x.cashSales||0);
+      const info=document.createElement('p');info.className='hint';
+      info.textContent='الافتتاحي: '+fmt(x.openingCash||0)+' | المبيعات النقدية: '+fmt(x.cashSales||0)+' | المتوقع: '+fmt(x.expectedCash??expected);
+      box.appendChild(info);
+      if(x.status==='closed'){const d=Number(x.actualCash||0)-Number(x.expectedCash??expected);const diff=document.createElement('b');diff.textContent='الفعلي: '+fmt(x.actualCash||0)+' | الفرق: '+fmt(d)+' '+(d>0?'(زيادة)':d<0?'(عجز)':'(متطابق)');diff.className=d===0?'profit':d>0?'':'low';box.appendChild(diff);}
+      $('shiftHistory').appendChild(box);
+    });
+  }catch(e){toast('تعذر تحميل سجل الورديات');}
+}
+async function startShift(){
+  if(role!=='cashier'||activeShift)return;
+  const opening=Number($('shiftOpeningCash').value);
+  if(!Number.isFinite(opening)||opening<0){toast('أدخل رصيدًا افتتاحيًا صحيحًا');return;}
+  try{
+    const id=fs.collection(sp('shifts')).doc().id,b=fs.batch();
+    b.set(fs.doc(sp('shifts/'+id)),{uid,by:me.displayName,openingCash:opening,cashSales:0,status:'open',openedAt:F.serverTimestamp()});
+    b.set(fs.doc(sp('activeShifts/'+uid)),{shiftId:id});
+    await b.commit();await loadActiveShift();await loadShifts();toast('بدأت الوردية. يمكنك البيع الآن');
+  }catch(e){toast(e&&e.code==='permission-denied'?'لديك وردية مفتوحة بالفعل أو لا يسمح النظام ببدئها':'تعذر بدء الوردية، تحقق من الاتصال');}
+}
+async function closeShift(){
+  if(role!=='cashier'||!activeShift)return;
+  if(busy||pend().length){toast('أكمل الفواتير المعلقة قبل إغلاق الوردية');return;}
+  const actual=Number($('shiftActualCash').value);
+  if(!Number.isFinite(actual)||actual<0){toast('أدخل النقد الفعلي الموجود في الصندوق');return;}
+  const x=activeShift,expected=Number(x.openingCash||0)+Number(x.cashSales||0),b=fs.batch();
+  b.update(fs.doc(sp('shifts/'+x.id)),{status:'closed',actualCash:actual,expectedCash:expected,closedAt:F.serverTimestamp()});
+  b.delete(fs.doc(sp('activeShifts/'+uid)));
+  try{await b.commit();activeShift=null;drawCart();renderShiftPanel();await loadShifts();const d=actual-expected;toast('أُغلقت الوردية. الفرق: '+fmt(d)+(d>0?' زيادة':d<0?' عجز':' دون فرق'));}
+  catch(e){toast('تعذر إغلاق الوردية، حدّث الصفحة وأعد المحاولة');}
+}
+$('shiftStartBtn').onclick=startShift;
+$('shiftCloseBtn').onclick=closeShift;
 /* ---------- التبويبات حسب الدور ---------- */
 function TABS_NOW(){
   if(role==='manager')return [['sell','البيع'],['inv','المخزون'],['rep','التقارير'],['ret','المرتجعات'],['cust','العملاء'],['perm','الصلاحيات'],['log','السجل'],['acc','الحسابات']];
@@ -988,6 +1055,7 @@ async function enter(u){
   $('gate').classList.add('hide');$('out').classList.remove('hide');
   $('st').textContent='● '+me.displayName;
   buildTabs();
+  await loadActiveShift();
   if(role!=='root'){
     unsubs.push(fs.collection(sp('products')).onSnapshot(s=>{prods=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>ms(a.updatedAt)-ms(b.updatedAt));refresh()},fail));
     if(role==='manager'){syncListeners();drawPaySel()}
