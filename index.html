@@ -223,7 +223,7 @@ tfoot td{font-weight:800}
       <div class="stat"><small>الرصيد الافتتاحي</small><div id="shiftOpeningView">0</div></div>
       <div class="stat"><small>المبيعات النقدية</small><div id="shiftCashSales">0</div></div>
       <div class="stat big"><small>النقد المتوقع</small><div id="shiftExpected">0</div></div></div>
-      <label>النقد الفعلي الموجود في الصندوق<input type="number" id="shiftActualCash" min="0" step="0.01" inputmode="decimal"></label>
+      <label>النقد الفعلي الموجود في الصندوق<input type="number" id="shiftActualCash" min="0" step="0.01" inputmode="decimal" required></label>
       <button class="btn" id="shiftCloseBtn" style="margin-top:10px">إغلاق الوردية</button></div>
   </div>
   <div id="shiftManager" class="hide"><p class="hint">سجل ورديات الكاشيرين في هذا المحل.</p></div>
@@ -1008,7 +1008,9 @@ async function startShift(){
 async function closeShift(){
   if(role!=='cashier'||!activeShift)return;
   if(busy||pend().length){toast('أكمل الفواتير المعلقة قبل إغلاق الوردية');return;}
-  const actual=Number($('shiftActualCash').value);
+  const actualText=$('shiftActualCash').value.trim();
+  if(!actualText){toast('أدخل النقد الفعلي الموجود في الصندوق');return;}
+  const actual=Number(actualText);
   if(!Number.isFinite(actual)||actual<0){toast('أدخل النقد الفعلي الموجود في الصندوق');return;}
   const x=activeShift;
   try{
