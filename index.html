@@ -213,6 +213,24 @@ tfoot td{font-weight:800}
   <div class="empty hide" id="me">ما فيه فواتير في هذا اليوم</div>
 </section>
 
+<section id="shifts" class="panel hide">
+  <h2>الورديات</h2>
+  <div id="shiftCashier">
+    <div id="shiftStart" class="panel"><p class="hint">ابدأ الوردية قبل البيع، وسجّل المبلغ الموجود في الصندوق عند البداية.</p>
+      <label>الرصيد الافتتاحي للصندوق<input type="number" id="shiftOpeningCash" min="0" step="0.01" inputmode="decimal" value="0"></label>
+      <button class="btn" id="shiftStartBtn" style="margin-top:10px">بدء الوردية</button></div>
+    <div id="shiftActive" class="panel hide"><div class="stats">
+      <div class="stat"><small>الرصيد الافتتاحي</small><div id="shiftOpeningView">0</div></div>
+      <div class="stat"><small>المبيعات النقدية</small><div id="shiftCashSales">0</div></div>
+      <div class="stat big"><small>النقد المتوقع</small><div id="shiftExpected">0</div></div></div>
+      <label>النقد الفعلي الموجود في الصندوق<input type="number" id="shiftActualCash" min="0" step="0.01" inputmode="decimal"></label>
+      <button class="btn" id="shiftCloseBtn" style="margin-top:10px">إغلاق الوردية</button></div>
+  </div>
+  <div id="shiftManager" class="hide"><p class="hint">سجل ورديات الكاشيرين في هذا المحل.</p></div>
+  <h2 style="margin-top:16px">سجل الورديات</h2><div id="shiftHistory"></div>
+  <div class="empty hide" id="shiftEmpty">لا توجد ورديات مسجلة</div>
+</section>
+
 <section id="ret" class="panel hide">
   <h2>المرتجعات (للمدير)</h2>
   <div class="filters"><label>تاريخ الفاتورة<input type="date" id="rday"></label></div>
@@ -284,7 +302,7 @@ function load(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}
 function save(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
 const SHOP_RE=/^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$/, USER_RE=/^[a-z0-9][a-z0-9._-]{1,30}$/, RESERVED=['admin','platform','root','system','test','null'];
 const authEmail=(u,s)=>u+'@'+s+'.pos.invalid';
-let CFG=null,auth=null,fs=null,F=null,uid='',shop='',role='',me=null,prods=[],costs={},cart={},tabNo='',unsubs=[],busy=false;
+let CFG=null,auth=null,fs=null,F=null,uid='',shop='',role='',me=null,prods=[],costs={},cart={},tabNo='',unsubs=[],busy=false,activeShift=null;
 const fmt=n=>(Math.round(n*100)/100).toLocaleString('en-US');
 const dayKey=d=>{const x=new Date(d);return x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0')};
 const ms=t=>t&&t.toMillis?t.toMillis():(+t||0);
@@ -299,6 +317,7 @@ const stockOf=p=>p.qty|0;
 const linesOf=x=>Array.isArray(x.items)?x.items:Object.entries(x.items||{}).map(([pid,i])=>({pid,...i}));
 
 function addToCart(p){
+  if(role==='cashier'&&!activeShift){toast('ابدأ الوردية أولًا قبل البيع');return false}
   if((cart[p.id]||0)>=stockOf(p)){toast('المخزون ما يكفي: '+p.name);return false}
   if(!cart[p.id]&&Object.keys(cart).length>=100){toast('الفاتورة وصلت الحد الأقصى (100 صنف)');return false}
   cart[p.id]=(cart[p.id]||0)+1;drawCart();return true;
@@ -352,7 +371,7 @@ function drawCart(){
     pl.onclick=()=>{if(cart[id]>=stockOf(p)){toast('المخزون ما يكفي');return}cart[id]++;drawCart()};
     box.appendChild(r);
   });
-  $('sum').textContent=fmt(sum);$('pay').disabled=!sum||busy||!payMode||!can(payMode)||(payMode==='credit'&&!payCid);
+  $('sum').textContent=fmt(sum);$('pay').disabled=!sum||busy||!payMode||!can(payMode)||(payMode==='credit'&&!payCid)||(role==='cashier'&&!activeShift);
 }
 /* ---------- البيع ----------
  * كل فاتورة = وثيقة sales (مع الإجمالي) + وثيقة حركة مخزون لكل بند + خصم qty لكل صنف، في دفعة ذرّية واحدة.
@@ -403,7 +422,13 @@ const NET_ERR=['timeout','unavailable','deadline-exceeded','aborted','internal',
 async function sendSale(rec){
   const b=fs.batch();
   const credit=rec.pay==='credit';
-  b.set(fs.doc(sp('sales/'+rec.id)),{t:F.serverTimestamp(),uid,by:me.displayName,items:rec.items,n:rec.items.length,total:rec.total,pay:credit?'credit':'cash',...(credit?{cid:rec.cid}:{})});
+  const saleData={t:F.serverTimestamp(),uid,by:me.displayName,items:rec.items,n:rec.items.length,total:rec.total,pay:credit?'credit':'cash',...(credit?{cid:rec.cid}:{})};
+  if(role==='cashier'){
+    if(!rec.shiftId)throw {code:'permission-denied'};
+    saleData.shiftId=rec.shiftId;
+    if(!credit)b.update(fs.doc(sp('shifts/'+rec.shiftId)),{cashSales:F.increment(rec.total),lastSale:rec.id});
+  }
+  b.set(fs.doc(sp('sales/'+rec.id)),saleData);
   if(credit){   // الدين يُسجَّل في نفس الدفعة الذرّية: خصم المخزون + الفاتورة + قيد دفتر + رصيد العميل
     b.set(fs.doc(sp('ledger/c_'+rec.id)),{cid:rec.cid,type:'credit',amount:rec.total,ref:rec.id,by:me.displayName,uid,t:F.serverTimestamp()});
     b.update(fs.doc(sp('customerAccounts/'+rec.cid)),{balance:F.increment(rec.total),lastEntry:'c_'+rec.id});
@@ -448,6 +473,7 @@ window.addEventListener('online',()=>flush());
 $('pendb').onclick=()=>flush();
 $('pay').onclick=async()=>{
   if(busy)return;
+  if(role==='cashier'&&!activeShift){toast('ابدأ الوردية أولًا قبل البيع');return}
   if(!payMode||!can(payMode)){toast('ليست لديك صلاحية هذا النوع من البيع');return}
   if(payMode==='credit'&&!payCid){toast('اختر العميل للبيع الآجل');return}
   const lines=[];
@@ -456,7 +482,7 @@ $('pay').onclick=async()=>{
     lines.push({pid:p.id,n:p.name,p:p.price,q:cart[id]})}
   if(!lines.length)return;
   const recs=[];for(let i=0;i<lines.length;i+=MAX_LINES){const items=lines.slice(i,i+MAX_LINES);
-    recs.push({id:fs.collection(sp('sales')).doc().id,items,total:sumLines(items),pay:payMode,...(payMode==='credit'?{cid:payCid}:{})})}
+    recs.push({id:fs.collection(sp('sales')).doc().id,items,total:sumLines(items),pay:payMode,...(payMode==='credit'?{cid:payCid}:{}),...(role==='cashier'?{shiftId:activeShift&&activeShift.id}:{})})}
   if(recs.length>1)toast('الفاتورة أكثر من '+MAX_LINES+' بنود، ستُسجَّل على '+recs.length+' فواتير');
   setPend(pend().concat(recs));       // يُحفظ قبل الإرسال
   cart={};busy=true;drawCart();drawPend();
@@ -993,8 +1019,8 @@ $('shiftStartBtn').onclick=startShift;
 $('shiftCloseBtn').onclick=closeShift;
 /* ---------- التبويبات حسب الدور ---------- */
 function TABS_NOW(){
-  if(role==='manager')return [['sell','البيع'],['inv','المخزون'],['rep','التقارير'],['ret','المرتجعات'],['cust','العملاء'],['perm','الصلاحيات'],['log','السجل'],['acc','الحسابات']];
-  if(role==='cashier'){const t=[['sell','البيع'],['mine','فواتيري']];if(can('reports'))t.push(['rep','التقارير']);if(custReadable())t.push(['cust','العملاء']);return t}
+  if(role==='manager')return [['sell','البيع'],['inv','المخزون'],['rep','التقارير'],['ret','المرتجعات'],['cust','العملاء'],['shifts','الورديات'],['perm','الصلاحيات'],['log','السجل'],['acc','الحسابات']];
+  if(role==='cashier'){const t=[['sell','البيع'],['mine','فواتيري'],['shifts','الوردية']];if(can('reports'))t.push(['rep','التقارير']);if(custReadable())t.push(['cust','العملاء']);return t}
   return [['shops','المحلات']];
 }
 function buildTabs(){
@@ -1006,7 +1032,7 @@ function buildTabs(){
 }
 function tab(id){
   tabNo=id;
-  ['sell','inv','rep','mine','ret','log','acc','shops','cust','perm'].forEach(s=>$(s).classList.toggle('hide',s!==id));
+  ['sell','inv','rep','mine','ret','log','acc','shops','cust','perm','shifts'].forEach(s=>$(s).classList.toggle('hide',s!==id));
   [...$('tabsbar').children].forEach(b=>b.classList.toggle('on',b.dataset.t===id));
   if(id==='rep'){if(!$('day').value)$('day').value=dayKey(Date.now());loadRep()}
   if(id==='ret'){if(!$('rday').value)$('rday').value=dayKey(Date.now());loadRet()}
@@ -1015,6 +1041,7 @@ function tab(id){
   if(id==='acc')loadAcc();
   if(id==='cust')loadCust();
   if(id==='perm')loadPerm();
+  if(id==='shifts')loadShifts();
   if(id==='shops')loadShops();
   refresh();
 }
@@ -1028,12 +1055,12 @@ function refresh(){
 
 /* ---------- الدخول ---------- */
 function showGate(which){
-  ['sell','inv','rep','mine','ret','log','acc','shops','cust','perm'].forEach(id=>$(id).classList.add('hide'));
+  ['sell','inv','rep','mine','ret','log','acc','shops','cust','perm','shifts'].forEach(id=>$(id).classList.add('hide'));
   $('tabsbar').classList.add('hide');$('out').classList.add('hide');$('st').textContent='';
   $('gate').classList.remove('hide');
   ['setup','login','chg'].forEach(x=>$(x).classList.toggle('hide',x!==which));
 }
-function resetState(){unsubs.forEach(f=>f());unsubs=[];costUnsub=null;custUnsub=null;perms={};custs=[];accts={};payMode='cash';payCid='';uid='';shop='';role='';me=null;prods=[];costs={};cart={};repSales=[];repRets=[];legacyCost={};busy=false;if($('pend'))$('pend').classList.add('hide')}
+function resetState(){unsubs.forEach(f=>f());unsubs=[];costUnsub=null;custUnsub=null;perms={};custs=[];accts={};payMode='cash';payCid='';uid='';shop='';role='';me=null;prods=[];costs={};cart={};activeShift=null;repSales=[];repRets=[];legacyCost={};busy=false;if($('pend'))$('pend').classList.add('hide')}
 async function enter(u){
   // الإيميل المشتق: username@shopcode.pos.invalid
   const m=(u.email||'').match(/^([^@]+)@([^.]+(?:\.[^.]+)*)\.pos\.invalid$/);
