@@ -426,7 +426,6 @@ async function sendSale(rec){
   if(role==='cashier'){
     if(!rec.shiftId)throw {code:'permission-denied'};
     saleData.shiftId=rec.shiftId;
-    if(!credit)b.update(fs.doc(sp('shifts/'+rec.shiftId)),{cashSales:F.increment(rec.total),lastSale:rec.id});
   }
   b.set(fs.doc(sp('sales/'+rec.id)),saleData);
   if(credit){   // الدين يُسجَّل في نفس الدفعة الذرّية: خصم المخزون + الفاتورة + قيد دفتر + رصيد العميل
@@ -462,7 +461,7 @@ async function flush(){
       const r=await settle(rec);
       if(r==='wait'){wait++;break}
       setPend(pend().filter(x=>x.id!==rec.id));
-      if(r==='ok')ok++;else{denied++;rec.items.forEach(l=>{cart[l.pid]=(cart[l.pid]||0)+l.q})}   // أعد البنود للسلة
+      if(r==='ok'){ok++;if(role==='cashier'&&rec.pay==='cash'&&activeShift&&rec.shiftId===activeShift.id)activeShift.cashSales=(Number(activeShift.cashSales)||0)+Number(rec.total||0)}else{denied++;rec.items.forEach(l=>{cart[l.pid]=(cart[l.pid]||0)+l.q})}   // أعد البنود للسلة
     }
   }finally{flushing=false;busy=false;drawPend();drawCart();drawProds()}
   if(denied)toast('تغيّر المخزون أو السعر من جهاز آخر. راجع الفاتورة وأعد المحاولة');
@@ -955,7 +954,7 @@ async function loadActiveShift(){
   if(role!=='cashier')return;
   try{
     const a=await fs.doc(sp('activeShifts/'+uid)).get();
-    if(a.exists){const id=a.data().shiftId,d=await fs.doc(sp('shifts/'+id)).get();if(d.exists&&d.data().status==='open')activeShift={id,...d.data()};}
+    if(a.exists){const id=a.data().shiftId,d=await fs.doc(sp('shifts/'+id)).get();if(d.exists&&d.data().status==='open'){const q=await fs.collection(sp('sales')).where('uid','==',uid).get();const cashSales=q.docs.reduce((n,x)=>{const v=x.data();return n+(v.shiftId===id&&v.pay==='cash'?Number(v.total||0):0)},0);activeShift={id,...d.data(),cashSales};}}
   }catch(e){activeShift=null;}
   drawCart();
 }
@@ -977,6 +976,8 @@ async function loadShifts(){
   try{
     const q=role==='manager'?await fs.collection(sp('shifts')).get():await fs.collection(sp('shifts')).where('uid','==',uid).get();
     const rows=q.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>ms(b.openedAt)-ms(a.openedAt));
+    if(role==='manager'&&rows.some(x=>x.status==='open')){const sq=await fs.collection(sp('sales')).get(),totals={};sq.docs.forEach(d=>{const v=d.data();if(v.shiftId&&v.pay==='cash')totals[v.shiftId]=(totals[v.shiftId]||0)+Number(v.total||0)});rows.forEach(x=>{if(x.status==='open')x.cashSales=totals[x.id]||0});}
+    if(role==='cashier'&&activeShift){const x=rows.find(v=>v.id===activeShift.id);if(x)x.cashSales=activeShift.cashSales;renderShiftPanel();}
     if(!rows.length){$('shiftEmpty').classList.remove('hide');return;}
     rows.forEach(x=>{
       const box=document.createElement('div');box.className='inv-card';
@@ -1009,11 +1010,15 @@ async function closeShift(){
   if(busy||pend().length){toast('أكمل الفواتير المعلقة قبل إغلاق الوردية');return;}
   const actual=Number($('shiftActualCash').value);
   if(!Number.isFinite(actual)||actual<0){toast('أدخل النقد الفعلي الموجود في الصندوق');return;}
-  const x=activeShift,expected=Number(x.openingCash||0)+Number(x.cashSales||0),b=fs.batch();
-  b.update(fs.doc(sp('shifts/'+x.id)),{status:'closed',actualCash:actual,expectedCash:expected,closedAt:F.serverTimestamp()});
-  b.delete(fs.doc(sp('activeShifts/'+uid)));
-  try{await b.commit();activeShift=null;drawCart();renderShiftPanel();await loadShifts();const d=actual-expected;toast('أُغلقت الوردية. الفرق: '+fmt(d)+(d>0?' زيادة':d<0?' عجز':' دون فرق'));}
-  catch(e){toast('تعذر إغلاق الوردية، حدّث الصفحة وأعد المحاولة');}
+  const x=activeShift;
+  try{
+    const q=await fs.collection(sp('sales')).where('uid','==',uid).get();
+    const cashSales=q.docs.reduce((n,d)=>{const v=d.data();return n+(v.shiftId===x.id&&v.pay==='cash'?Number(v.total||0):0)},0);
+    const expected=Number(x.openingCash||0)+cashSales,b=fs.batch();
+    b.update(fs.doc(sp('shifts/'+x.id)),{status:'closed',cashSales,actualCash:actual,expectedCash:expected,closedAt:F.serverTimestamp()});
+    b.delete(fs.doc(sp('activeShifts/'+uid)));
+    await b.commit();activeShift=null;drawCart();renderShiftPanel();await loadShifts();const d=actual-expected;toast('أُغلقت الوردية. الفرق: '+fmt(d)+(d>0?' زيادة':d<0?' عجز':' دون فرق'));
+  }catch(e){toast('تعذر إغلاق الوردية، حدّث الصفحة وأعد المحاولة');}
 }
 $('shiftStartBtn').onclick=startShift;
 $('shiftCloseBtn').onclick=closeShift;
