@@ -28,17 +28,18 @@ async function seed() {
     await member('shopa', 'casA1', 'cas1', 'cashier');
     await member('shopa', 'casA2', 'cas2', 'cashier');
     await member('shopa', 'casOff', 'off', 'cashier', false);
+    await member('shopa', 'casLeg', 'leg', 'cashier');
     await member('shopb', 'mgrB', 'mgrb', 'manager');
     await member('shopb', 'casB', 'casb', 'cashier');
     const perm = (s, uid, o = {}) => mk(`shops/${s}/perms/${uid}`, { cash: true, credit: false, customersEdit: false, customersView: false,
       payments: false, profits: false, reports: false, closeAccount: false, ...o });
-    await perm('shopa', 'casA1'); await perm('shopa', 'casA2'); await perm('shopa', 'casOff'); await perm('shopb', 'casB');
+    await perm('shopa', 'casA1'); await perm('shopa', 'casA2'); await perm('shopa', 'casOff'); await perm('shopa', 'casLeg'); await perm('shopb', 'casB');
     const shift = (shop, uid, by) => Promise.all([
-      mk(`shops/${shop}/shifts/sh_${uid}`, { uid, by, openingCash: 100, cashSales: 0, status: 'open', openedAt: T }),
+      mk(`shops/${shop}/shifts/sh_${uid}`, { uid, by, openingCash: 100, cashSales: 0, status: 'open', openedAt: T, ...(uid === 'casLeg' ? {} : { v: 2 }) }),
       updateDoc(doc(db, `shops/${shop}/members/${uid}`), { activeShiftId: `sh_${uid}` })
     ]);
     await shift('shopa', 'casA1', 'CAS1'); await shift('shopa', 'casA2', 'CAS2');
-    await shift('shopa', 'casOff', 'OFF'); await shift('shopb', 'casB', 'CASB');
+    await shift('shopa', 'casOff', 'OFF'); await shift('shopa', 'casLeg', 'LEG'); await shift('shopb', 'casB', 'CASB');
     const cust = (id, o = {}, bal = 0) => Promise.all([
       mk(`shops/shopa/customers/${id}`, { name: 'عميل ' + id, creditEnabled: true, closed: false, updatedAt: T, createdAt: T, ...o }),
       mk(`shops/shopa/customerAccounts/${id}`, { balance: bal, lastEntry: 'seed' })]);
@@ -61,6 +62,7 @@ const mgrB = () => as('mgrB', 'mgrb', 'shopb');
 const cas1 = () => as('casA1', 'cas1', 'shopa');
 const cas2 = () => as('casA2', 'cas2', 'shopa');
 const casOff = () => as('casOff', 'off', 'shopa');
+const casLeg = () => as('casLeg', 'leg', 'shopa');
 const casB = () => as('casB', 'casb', 'shopb');
 const root = () => env.authenticatedContext('root', { email: 'owner@admin.pos.invalid' }).firestore();
 const eve = () => env.authenticatedContext('eve', { email: EM('eve', 'shopa') }).firestore();   // signed up, no membership
@@ -77,6 +79,8 @@ function saleBatch(db, saleId, uid, by, lines, over = {}) {
   const shiftId = over.shiftId ?? (cashier ? `sh_${uid}` : null);
   const shiftFields = cashier ? { shiftId } : {};
   b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'cash', ...shiftFields, ...(over.sale || {}) });
+  if (cashier && !over.credit && !over.noShiftUpdate && shiftId !== 'sh_casLeg')   // cash sale: the shift counter moves in the SAME batch
+    b.update(D(db, `shops/shopa/shifts/${shiftId}`), { cashSales: increment(over.shiftDelta ?? tot), lastSale: over.shiftLast ?? saleId });
   if (over.credit) {   // credit sale: sale.pay='credit' + ledger entry + account balance, all in the same batch
     const cid = over.credit;
     b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'credit', cid, ...shiftFields, ...(over.sale || {}) });
@@ -386,14 +390,14 @@ test('SUCCESSFUL SALE: sale doc (with verified total) + movement + atomic stock 
   eq(await exists('shops/shopa/stockMoves/sA_p1'), true, 'move p1'); eq(await exists('shops/shopa/stockMoves/sA_p2'), true, 'move p2');
   const s = await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/sales/sA'))); eq(s.data().total, 32, 'total'); eq(s.data().n, 2, 'n');
   eq(s.data().shiftId, 'sh_casA1', 'sale shift link');
-  const sh = await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/shifts/sh_casA1'))); eq(sh.data().cashSales, 0, 'shift sales total is finalized at close');
+  const sh = await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/shifts/sh_casA1'))); eq(sh.data().cashSales, 32, 'server-kept shift counter = verified sale total'); eq(sh.data().lastSale, 'sA');
 });
 
 test('CASHIER SHIFT: cannot sell without an open shift; close once; then open a new shift', async () => {
   await assertSucceeds(getDocs(collection(mgrA(), 'shops/shopa/shifts')));
   await assertFails(getDoc(D(cas1(), 'shops/shopa/shifts/sh_casA2')));
   const db = cas1();
-  await assertFails(setDoc(D(db, 'shops/shopa/shifts/second-open'), { uid: 'casA1', by: 'CAS1', openingCash: 0, cashSales: 0, status: 'open', openedAt: serverTimestamp() }));
+  await assertFails(setDoc(D(db, 'shops/shopa/shifts/second-open'), { uid: 'casA1', by: 'CAS1', openingCash: 0, cashSales: 0, status: 'open', openedAt: serverTimestamp(), v: 2 }));
   await assertFails(saleBatch(db, 'noShift', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { shiftId: 'missing' }).commit());
   const close = writeBatch(db);
   close.update(D(db, 'shops/shopa/shifts/sh_casA1'), { status: 'closed', actualCash: 97, expectedCash: 100, closedAt: serverTimestamp() });
@@ -401,7 +405,7 @@ test('CASHIER SHIFT: cannot sell without an open shift; close once; then open a 
   await assertSucceeds(close.commit());
   await assertFails(saleBatch(db, 'closedShiftSale', 'casA1', 'CAS1', [{ ...P1, q: 1 }]).commit());
   const reopen = writeBatch(db);
-  reopen.set(D(db, 'shops/shopa/shifts/sh2_casA1'), { uid: 'casA1', by: 'CAS1', openingCash: 25, cashSales: 0, status: 'open', openedAt: serverTimestamp() });
+  reopen.set(D(db, 'shops/shopa/shifts/sh2_casA1'), { uid: 'casA1', by: 'CAS1', openingCash: 25, cashSales: 0, status: 'open', openedAt: serverTimestamp(), v: 2 });
   reopen.update(D(db, 'shops/shopa/members/casA1'), { activeShiftId: 'sh2_casA1' });
   await assertSucceeds(reopen.commit());
   await assertSucceeds(saleBatch(db, 'afterReopen', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { shiftId: 'sh2_casA1' }).commit());
@@ -909,6 +913,145 @@ test('DEACTIVATED cashier keeps no customer/credit/payment access even if the pe
   await setPerms('casOff', { credit: true, payments: true, customersView: true });
   await assertFails(getDoc(D(casOff(), 'shops/shopa/customers/k1')));
   await assertFails(saleBatch(casOff(), 'of1', 'casOff', 'OFF', [{ ...C1, q: 1 }], { credit: 'k1' }).commit());
+});
+
+
+// ============================ G. shifts: server-kept cash counter, start / history / close ============================
+const SH = 'shops/shopa/shifts/sh_casA1';
+const shiftOf = async (id = 'sh_casA1') => { let d; await env.withSecurityRulesDisabled(async (c) => { d = (await getDoc(D(c.firestore(), `shops/shopa/shifts/${id}`))).data(); }); return d; };
+const memberShift = async (uid) => { let d; await env.withSecurityRulesDisabled(async (c) => { d = (await getDoc(D(c.firestore(), `shops/shopa/members/${uid}`))).data().activeShiftId ?? null; }); return d; };
+function closeShiftBatch(db, uid, id, f, o = {}) {
+  const b = writeBatch(db);
+  b.update(D(db, `shops/shopa/shifts/${id}`), { status: 'closed', actualCash: 95, expectedCash: 100, closedAt: serverTimestamp(), ...f });
+  if (!o.keepPointer) b.update(D(db, `shops/shopa/members/${uid}`), { activeShiftId: null });
+  return b;
+}
+function startShiftBatch(db, uid, id, f = {}, o = {}) {
+  const b = writeBatch(db);
+  const doc0 = { uid, by: uid === 'casA1' ? 'CAS1' : 'X', openingCash: 10, cashSales: 0, status: 'open', openedAt: serverTimestamp(), v: 2, ...f };
+  if (o.noV) delete doc0.v;
+  b.set(D(db, `shops/shopa/shifts/${id}`), doc0);
+  if (!o.noPointer) b.update(D(db, `shops/shopa/members/${uid}`), { activeShiftId: o.pointer ?? id });
+  return b;
+}
+async function closedCashier(uid, db) {   // helper: close the seeded shift so a new one can be started
+  await assertSucceeds(closeShiftBatch(db, uid, `sh_${uid}`, {}).commit());
+}
+
+test('SHIFT START: needs v2 shape, zero counter, non-negative opening cash, own pointer; one open shift at a time', async () => {
+  const db = cas1(); await closedCashier('casA1', db);
+  await assertFails(startShiftBatch(db, 'casA1', 'n1', {}, { noV: true }).commit());                 // missing version
+  await assertFails(startShiftBatch(db, 'casA1', 'n2', { v: 1 }).commit());
+  await assertFails(startShiftBatch(db, 'casA1', 'n3', { cashSales: 50 }).commit());               // pre-loaded counter
+  await assertFails(startShiftBatch(db, 'casA1', 'n4', { openingCash: -1 }).commit());
+  await assertFails(startShiftBatch(db, 'casA1', 'n5', { uid: 'casA2' }).commit());                // for somebody else
+  await assertFails(startShiftBatch(db, 'casA1', 'n6', { by: 'MGR' }).commit());                   // forged name
+  await assertFails(startShiftBatch(db, 'casA1', 'n7', { status: 'closed' }).commit());
+  await assertFails(startShiftBatch(db, 'casA1', 'n8', {}, { noPointer: true }).commit());         // shift without pointer
+  await assertFails(startShiftBatch(db, 'casA1', 'n9', {}, { pointer: 'other' }).commit());        // pointer to a different shift
+  await assertFails(startShiftBatch(db, 'casA1', 'nA', { lastSale: 'x' }).commit());               // extra key
+  await assertFails(startShiftBatch(mgrA(), 'mgrA', 'nB').commit());                               // managers do not run shifts
+  await assertSucceeds(startShiftBatch(db, 'casA1', 'ok1', { openingCash: 40 }).commit());
+  eq(await memberShift('casA1'), 'ok1');
+  await assertFails(startShiftBatch(db, 'casA1', 'ok2').commit());                                  // already has an open shift
+  eq(await memberShift('casA1'), 'ok1');
+});
+test('SHIFT START: a cashier cannot move another cashier pointer or start a shift in another shop', async () => {
+  await assertFails(updateDoc(D(cas1(), 'shops/shopa/members/casA2'), { activeShiftId: null }));
+  await assertFails(updateDoc(D(cas1(), 'shops/shopa/members/casA1'), { activeShiftId: 'sh_casA2' }));
+  await assertFails(updateDoc(D(casB(), 'shops/shopa/members/casA1'), { activeShiftId: null }));
+  await assertFails(setDoc(D(casB(), 'shops/shopa/shifts/zz'), { uid: 'casB', by: 'CASB', openingCash: 0, cashSales: 0, status: 'open', openedAt: serverTimestamp(), v: 2 }));
+});
+test('SHIFT COUNTER: every cash sale moves it by exactly its total; credit sales do not', async () => {
+  await assertSucceeds(saleBatch(cas1(), 'a1', 'casA1', 'CAS1', [{ ...P1, q: 2 }]).commit());                       // 20
+  await assertSucceeds(saleBatch(cas1(), 'a2', 'casA1', 'CAS1', [{ ...P2, q: 3 }]).commit());                       // 12
+  eq((await shiftOf()).cashSales, 32, 'two cash sales'); eq((await shiftOf()).lastSale, 'a2');
+  await casWith({ credit: true });
+  await assertSucceeds(saleBatch(cas1(), 'a3', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { credit: 'k1' }).commit());     // credit: counter untouched
+  eq((await shiftOf()).cashSales, 32, 'credit sale does not enter the cash counter');
+});
+test('SHIFT COUNTER TAMPERING: skipped, understated, inflated, replayed, foreign or standalone updates are refused', async () => {
+  const L = [{ ...P1, q: 1 }];
+  await assertFails(saleBatch(cas1(), 'b1', 'casA1', 'CAS1', L, { noShiftUpdate: true }).commit());                 // cash sale hidden from the drawer total
+  await assertFails(saleBatch(cas1(), 'b2', 'casA1', 'CAS1', L, { shiftDelta: 1 }).commit());                       // understated
+  await assertFails(saleBatch(cas1(), 'b3', 'casA1', 'CAS1', L, { shiftDelta: 500 }).commit());                     // inflated
+  await assertFails(saleBatch(cas1(), 'b4', 'casA1', 'CAS1', L, { shiftLast: 'someone-else' }).commit());           // marker not this sale
+  await assertFails(updateDoc(D(cas1(), SH), { cashSales: 0 }));                                                      // direct
+  await assertFails(updateDoc(D(cas1(), SH), { cashSales: increment(-5), lastSale: 'zz' }));
+  await assertFails(updateDoc(D(cas1(), SH), { cashSales: 999, lastSale: 'sP' }));                                    // marker of a pre-existing sale
+  await assertFails(updateDoc(D(mgrA(), SH), { cashSales: 0 }));
+  await assertFails(updateDoc(D(cas2(), SH), { cashSales: 5, lastSale: 'x' }));                                        // another cashier
+  eq((await shiftOf()).cashSales, 0, 'counter untouched by every attempt'); eq(await qtyOf('p1'), 5);
+  await assertSucceeds(saleBatch(cas1(), 'b5', 'casA1', 'CAS1', L).commit());
+  await assertFails(saleBatch(cas1(), 'b5', 'casA1', 'CAS1', L).commit());                                            // replay of the same sale id
+  eq((await shiftOf()).cashSales, 10);
+  const db = cas1(), b = writeBatch(db);                                                                               // a second accrual in the same batch as a sale
+  b.update(D(db, SH), { cashSales: increment(10), lastSale: 'b5' }); await assertFails(b.commit());
+});
+test('SHIFT CLOSE: expected cash comes from the server counter; a client-supplied total, wrong expected, or negative cash is refused', async () => {
+  const db = cas1();
+  await assertSucceeds(saleBatch(db, 'c1', 'casA1', 'CAS1', [{ ...P1, q: 2 }]).commit());                              // counter 20, expected 120
+  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 100 }).commit());                         // ignores the counter
+  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { cashSales: 0, expectedCash: 100 }).commit());           // rewrites the counter to hide sales
+  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { cashSales: 20, expectedCash: 120 }).commit());          // v2: counter is not a client field
+  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 120, actualCash: -1 }).commit());
+  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 120, actualCash: 'a' }).commit());
+  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 120, status: 'open' }).commit());
+  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 120, openingCash: 0 }).commit());         // rewrites history
+  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 120 }, { keepPointer: true }).commit()); // closed shift still pointed at
+  await assertFails(closeShiftBatch(mgrA(), 'mgrA', 'sh_casA1', { expectedCash: 120 }, { keepPointer: true }).commit());
+  await assertFails(closeShiftBatch(cas2(), 'casA2', 'sh_casA1', { expectedCash: 120 }, { keepPointer: true }).commit());
+  eq((await shiftOf()).status, 'open');
+  await assertSucceeds(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 120, actualCash: 118 }).commit());
+  const s = await shiftOf(); eq(s.status, 'closed'); eq(s.expectedCash, 120); eq(s.actualCash, 118); eq(s.cashSales, 20); eq(s.openingCash, 100);
+  eq(await memberShift('casA1'), null);
+});
+test('SHIFT CLOSE: closed shift is final (no second close, no accrual, no sale on it)', async () => {
+  const db = cas1();
+  await assertSucceeds(closeShiftBatch(db, 'casA1', 'sh_casA1', {}).commit());
+  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { actualCash: 1 }, { keepPointer: true }).commit());
+  await assertFails(updateDoc(D(db, SH), { cashSales: 5, lastSale: 'q' }));
+  await assertFails(saleBatch(db, 'd1', 'casA1', 'CAS1', [{ ...P1, q: 1 }]).commit());
+  await assertFails(deleteDoc(D(db, SH))); await assertFails(deleteDoc(D(mgrA(), SH)));
+});
+test('SHIFT HISTORY: manager reads all shifts of the shop; a cashier only their own (queries); nobody from another shop', async () => {
+  await assertSucceeds(getDocs(collection(mgrA(), 'shops/shopa/shifts')));
+  await assertSucceeds(getDocs(query(collection(cas1(), 'shops/shopa/shifts'), where('uid', '==', 'casA1'))));
+  await assertFails(getDocs(collection(cas1(), 'shops/shopa/shifts')));                                              // unfiltered list
+  await assertFails(getDocs(query(collection(cas1(), 'shops/shopa/shifts'), where('uid', '==', 'casA2'))));
+  await assertFails(getDoc(D(cas1(), 'shops/shopa/shifts/sh_casA2')));
+  for (const db of [casB(), mgrB(), root()]) await assertFails(getDocs(collection(db, 'shops/shopa/shifts')));
+  await assertFails(getDoc(D(casOff(), 'shops/shopa/shifts/sh_casOff')));                                             // deactivated cashier
+});
+test('SHIFT per cashier: closing or selling in one cashier shift never touches another cashier shift', async () => {
+  await assertSucceeds(saleBatch(cas2(), 'e1', 'casA2', 'CAS2', [{ ...P1, q: 1 }]).commit());
+  await assertSucceeds(closeShiftBatch(cas1(), 'casA1', 'sh_casA1', {}).commit());
+  const s2 = await shiftOf('sh_casA2'); eq(s2.status, 'open'); eq(s2.cashSales, 10); eq(await memberShift('casA2'), 'sh_casA2');
+  await assertSucceeds(saleBatch(cas2(), 'e2', 'casA2', 'CAS2', [{ ...P1, q: 1 }]).commit());
+});
+test('LEGACY SHIFT (opened before v2, no counter): can still be closed once with the old rule, cannot make cash sales, can start a v2 shift after', async () => {
+  const db = casLeg();
+  await assertFails(saleBatch(db, 'l1', 'casLeg', 'LEG', [{ ...P1, q: 1 }]).commit());                                // cash sale needs the v2 counter
+  const b = writeBatch(db);
+  b.update(D(db, 'shops/shopa/shifts/sh_casLeg'), { status: 'closed', cashSales: 7, actualCash: 107, expectedCash: 107, closedAt: serverTimestamp() });
+  b.update(D(db, 'shops/shopa/members/casLeg'), { activeShiftId: null });
+  await assertSucceeds(b.commit());
+  const s = await shiftOf('sh_casLeg'); eq(s.status, 'closed'); eq(s.cashSales, 7);
+  await assertSucceeds(startShiftBatch(db, 'casLeg', 'nl1', { by: 'LEG' }).commit());
+  await assertSucceeds(saleBatch(db, 'l2', 'casLeg', 'LEG', [{ ...P1, q: 1 }], { shiftId: 'nl1' }).commit());
+});
+test('CASH SALE 1..6 LINES with the shift counter (reports the first failing size)', async () => {
+  await env.withSecurityRulesDisabled(async (c) => { const adm = c.firestore();
+    for (let i = 0; i < 8; i++) await setDoc(D(adm, `shops/shopa/products/m${i}`), { name: `m${i}`, price: 2, qty: 10, active: true }); });
+  const lines = (n) => Array.from({ length: n }, (_, i) => ({ pid: `m${i}`, n: `m${i}`, p: 2, q: 1 }));
+  const report = [];
+  for (let n = 1; n <= 6; n++) {
+    try { await assertSucceeds(saleBatch(cas1(), 'm' + n, 'casA1', 'CAS1', lines(n)).commit()); report.push(`${n}:ok`); }
+    catch (e) { report.push(`${n}:FAIL(${String(e.message).replace(/\s+/g, ' ').slice(0, 220)})`); }
+  }
+  console.log('SHIFT CASH BASKET REPORT ' + report.join(' | '));
+  if (report.some(x => x.includes('FAIL'))) throw new Error('cash basket sizes: ' + report.join(' | '));
+  eq((await shiftOf()).cashSales, 2 * (1 + 2 + 3 + 4 + 5 + 6), 'counter after six sales');
 });
 test('migration is CLOSED by default: nobody can write historical data', async () => {
   await assertFails(setDoc(D(root(), 'shops/shopa/sales/L1'), legacySale()));

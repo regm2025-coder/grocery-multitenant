@@ -10,7 +10,7 @@ const seed = () => {
   const docs = Object.fromEntries([
     ['admins/root', { x: 1 }], ['shops/shopa', { name: 'بقالة أ', active: true }], ['shops/shopb', { name: 'بقالة ب', active: true }],
     m('shopa', 'mgrA', 'mgra', 'manager'), m('shopa', 'casA1', 'cas1', 'cashier', { activeShiftId: 'shift-casA1' }),
-    ['shops/shopa/shifts/shift-casA1', { uid: 'casA1', by: 'CAS1', openingCash: 100, cashSales: 0, status: 'open', openedAt: { ms: 1 } }],
+    ['shops/shopa/shifts/shift-casA1', { uid: 'casA1', by: 'CAS1', openingCash: 100, cashSales: 0, status: 'open', openedAt: { ms: 1 }, v: 2 }],
     m('shopa', 'casNew', 'newb', 'cashier', { mustChangePassword: true }),
     ['shops/shopa/products/p1', { name: 'رز', code: '111', price: 10, qty: 5, active: true }],
     ['shops/shopa/products/p2', { name: 'سكر', code: '222', price: 4, qty: 1, active: true }],
@@ -248,6 +248,31 @@ const seed = () => {
   await p.evaluate(() => { window.__manual = false; });
   ok(p.errs.length === 0, 'no JS errors (manager customers/permissions): ' + p.errs.join('|'));
 
+
+
+  // 9) SHIFTS: cash counter moves with the sale, close uses the server counter, history, start a new one
+  p = await open(); await login(p, 'shopa', 'cas1', 'caspass12');
+  await p.click('.prod >> text=رز'); await p.click('#pay'); await p.waitForTimeout(300);
+  st = await store(p); const sale1 = Object.entries(st.docs).find(([k]) => k.startsWith('shops/shopa/sales/'));
+  ok(st.docs['shops/shopa/shifts/shift-casA1'].cashSales === 10 && st.docs['shops/shopa/shifts/shift-casA1'].lastSale === sale1[0].split('/').pop(), 'cash sale moves the shift counter in the same write (counter 10, marker = sale id)');
+  await p.click('#tabsbar button >> text=الوردية'); await p.waitForTimeout(250);
+  ok((await p.textContent('#shiftExpected')).replace(/,/g, '') === '110', 'shift panel: expected cash = opening 100 + counter 10');
+  await p.click('#shiftCloseBtn'); await p.waitForTimeout(150);
+  ok((await p.$eval('#toast', e => e.textContent)).includes('النقد الفعلي') && (await store(p)).docs['shops/shopa/shifts/shift-casA1'].status === 'open', 'closing without the actual cash is refused');
+  await p.fill('#shiftActualCash', '108'); await p.click('#shiftCloseBtn'); await p.waitForTimeout(400);
+  st = await store(p); const cl = st.docs['shops/shopa/shifts/shift-casA1'];
+  ok(cl.status === 'closed' && cl.expectedCash === 110 && cl.actualCash === 108 && cl.cashSales === 10 && !st.docs['shops/shopa/members/casA1'].activeShiftId, 'close: expected from the stored counter, actual recorded, pointer cleared');
+  ok((await p.textContent('#shiftHistory')).includes('عجز') && (await p.textContent('#shiftHistory')).includes('مغلقة'), 'history lists the closed shift with its variance');
+  ok(await p.$eval('#shiftStart', e => !e.classList.contains('hide')), 'after closing the "start shift" form is shown');
+  await p.click('#tabsbar button >> text=البيع'); await p.click('.prod >> text=رز');
+  ok(await p.$eval('#pay', e => e.disabled), 'cannot sell after the shift is closed');
+  await p.click('#clr'); await p.click('#tabsbar button >> text=الوردية'); await p.fill('#shiftOpeningCash', '50'); await p.click('#shiftStartBtn'); await p.waitForTimeout(400);
+  st = await store(p); const nsh = Object.entries(st.docs).find(([k, v]) => k.startsWith('shops/shopa/shifts/') && v.status === 'open');
+  ok(nsh && nsh[1].openingCash === 50 && nsh[1].v === 2 && nsh[1].cashSales === 0 && st.docs['shops/shopa/members/casA1'].activeShiftId === nsh[0].split('/').pop(), 'start: new v2 shift with opening 50, counter 0, pointer set');
+  ok((await p.textContent('#shiftHistory')).split('مفتوحة').length >= 2 && (await p.textContent('#shiftHistory')).includes('مغلقة'), 'history shows both the open and the closed shift');
+  await p.click('#tabsbar button >> text=البيع'); await p.click('.prod >> text=رز');
+  ok(!(await p.$eval('#pay', e => e.disabled)), 'selling works again on the new shift');
+  ok(p.errs.length === 0, 'no JS errors (shifts): ' + p.errs.join('|'));
 
   await br.close(); srv.close(); console.log(fails ? `\n${fails} FAILED` : '\nALL UI SMOKE CHECKS PASSED'); process.exit(fails ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(2); });

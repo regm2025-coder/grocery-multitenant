@@ -134,6 +134,32 @@ service cloud.firestore {
               && getAfter(shiftPath(s, b.activeShiftId)).data.status == 'closed'));
     }
 
+    function shiftAccrue(s, id) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return b.get('v', 1) == 2
+        && d.diff(b).affectedKeys().hasOnly(['cashSales','lastSale'])
+        && d.lastSale is string && safeId(d.lastSale) && d.lastSale != b.get('lastSale', '')
+        && !exists(salePath(s, d.lastSale)) && existsAfter(salePath(s, d.lastSale))
+        && getAfter(salePath(s, d.lastSale)).data.shiftId == id
+        && getAfter(salePath(s, d.lastSale)).data.uid == request.auth.uid
+        && getAfter(salePath(s, d.lastSale)).data.pay == 'cash'
+        && d.cashSales is number
+        && math.abs(d.cashSales - b.cashSales - getAfter(salePath(s, d.lastSale)).data.total) < 0.005;
+    }
+    function shiftClose(s) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return d.status == 'closed'
+        && d.diff(b).affectedKeys().hasOnly(b.get('v', 1) == 2 ? ['status','actualCash','expectedCash','closedAt']
+                                                                : ['status','cashSales','actualCash','expectedCash','closedAt'])
+        && d.cashSales is number && d.cashSales >= 0
+        && d.actualCash is number && d.actualCash >= 0
+        && d.expectedCash == b.openingCash + d.cashSales
+        && d.closedAt == request.time
+        && getAfter(memberPath(s, request.auth.uid)).data.activeShiftId == null;
+    }
+
     // ====================== permissions, customers, credit sales, payments ======================
     // Permission doc: 8 booleans + lastAudit. Created only together with the cashier (least-privilege defaults:
     // only 'cash' on). Changed only by a manager, ONE permission per request, together with a fresh audit doc that
@@ -299,6 +325,7 @@ service cloud.firestore {
         && ((d.pay == 'cash' && !('cid' in d) && can(s, 'cash'))
             || (d.pay == 'credit' && safeId(d.cid) && can(s, 'credit') && existsAfter(ledgerPath(s, 'c_' + sid))))
         && (member.role == 'manager' || member.activeShiftId == d.shiftId)
+        && (member.role == 'manager' || d.pay != 'cash' || getAfter(shiftPath(s, d.shiftId)).data.lastSale == sid)
         && d.t == request.time
         && d.uid == request.auth.uid
         && d.by == member.displayName
@@ -582,23 +609,21 @@ service cloud.firestore {
       match /shifts/{id} {
         allow get, list: if isManager(s) || (isActiveMember(s) && resource.data.uid == request.auth.uid);
         allow create: if isActiveMember(s) && !isManager(s)
-          && request.resource.data.keys().hasOnly(['uid','by','openingCash','cashSales','status','openedAt'])
-          && request.resource.data.keys().hasAll(['uid','by','openingCash','cashSales','status','openedAt'])
+          && request.resource.data.keys().hasOnly(['uid','by','openingCash','cashSales','status','openedAt','v'])
+          && request.resource.data.keys().hasAll(['uid','by','openingCash','cashSales','status','openedAt','v'])
+          && request.resource.data.v == 2
           && request.resource.data.uid == request.auth.uid && request.resource.data.by == myName(s)
           && request.resource.data.openingCash is number && request.resource.data.openingCash >= 0
           && request.resource.data.cashSales == 0 && request.resource.data.status == 'open'
           && request.resource.data.openedAt == request.time
           && getAfter(memberPath(s, request.auth.uid)).data.activeShiftId == id;
+        // (1) cash accrual: ONLY together with the cash sale that created it, delta == that sale's verified total
+        // (2) close: expected cash is derived from the SERVER-kept counter, never from a client-supplied total
+        //     (shifts opened before v2 have no counter: they keep the old close rule and can no longer be created)
         allow update: if isActiveMember(s) && !isManager(s) && resource.data.uid == request.auth.uid
           && resource.data.status == 'open'
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','cashSales','actualCash','expectedCash','closedAt'])
-          && request.resource.data.status == 'closed'
-          && request.resource.data.cashSales is number && request.resource.data.cashSales >= 0
-          && request.resource.data.actualCash is number && request.resource.data.actualCash >= 0
-          && request.resource.data.expectedCash == resource.data.openingCash + request.resource.data.cashSales
-          && request.resource.data.closedAt == request.time
           && get(memberPath(s, request.auth.uid)).data.activeShiftId == id
-          && getAfter(memberPath(s, request.auth.uid)).data.activeShiftId == null;
+          && (shiftAccrue(s, id) || shiftClose(s));
         allow delete: if false;
       }
       // ---------- sales (immutable; total verified; cashier sees only their own) ----------
