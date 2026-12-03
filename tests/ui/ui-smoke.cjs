@@ -104,7 +104,7 @@ const seed = () => {
 
   // 3) manager: sees cost & profit; creates a cashier
   await p.click('#out'); await login(p, 'shopa', 'mgra', 'mgrpass12');
-  const mt = await p.$eval('#tabsbar button', b => b.map(x => x.textContent)); ok(mt.includes('التقارير') && mt.includes('المخزون') && mt.includes('الحسابات') && mt.includes('الورديات'), 'manager tabs include shift history: ' + mt);
+  const mt = await p.$$eval('#tabsbar button', b => b.map(x => x.textContent)); ok(mt.includes('التقارير') && mt.includes('المخزون') && mt.includes('الحسابات') && mt.includes('الورديات'), 'manager tabs include shift history: ' + mt);
   await p.click('#tabsbar button >> text=الورديات'); await p.waitForTimeout(250);
   ok((await p.textContent('#shiftHistory')).includes('CAS1'), 'manager can view cashier shift history');
   await p.click('#tabsbar button >> text=التقارير'); await p.waitForTimeout(400);
