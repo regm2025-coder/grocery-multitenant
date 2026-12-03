@@ -25,6 +25,9 @@ service cloud.firestore {
     function paymentPath(s, id)  { return /databases/$(database)/documents/shops/$(s)/payments/$(id); }
     function srPath(s, id)    { return /databases/$(database)/documents/shops/$(s)/saleReturns/$(id); }
 
+    function shiftPath(s, id) { return /databases/$(database)/documents/shops/$(s)/shifts/$(id); }
+    function activeShiftPath(s, u) { return /databases/$(database)/documents/shops/$(s)/activeShifts/$(u); }
+
     // ---------- identity helpers ----------
     function signedIn() { return request.auth != null; }
 
@@ -272,15 +275,27 @@ service cloud.firestore {
     }
     function slotAmt(it, i) { return i < it.size() ? it[i].p * it[i].q : 0; }
 
+    function cashierHasOpenShift(s, d) {
+      let a = get(activeShiftPath(s, request.auth.uid)).data;
+      let sh = get(shiftPath(s, a.shiftId)).data;
+      return exists(activeShiftPath(s, request.auth.uid))
+        && a.shiftId == d.shiftId && exists(shiftPath(s, d.shiftId))
+        && sh.uid == request.auth.uid && sh.status == 'open';
+    }
+
     // Sales carry NO cost. total is VERIFIED against the lines; prices are verified by the stock decrement
     // (it must equal the product's current price). Immutable once written.
     function validSale(s, sid) {
       let d = request.resource.data;
       let it = d.items;
-      return onlyKeys(['t','uid','by','items','n','total','pay','cid'])
+      return onlyKeys(['t','uid','by','items','n','total','pay','cid','shiftId'])
         && hasKeys(['t','uid','by','items','n','total','pay'])
         && ((d.pay == 'cash' && !('cid' in d) && can(s, 'cash'))
             || (d.pay == 'credit' && safeId(d.cid) && can(s, 'credit') && existsAfter(ledgerPath(s, 'c_' + sid))))
+        && ((isManager(s) && !('shiftId' in d))
+            || (!isManager(s) && d.shiftId is string && safeId(d.shiftId) && cashierHasOpenShift(s, d)
+                && (d.pay != 'cash' || (existsAfter(shiftPath(s, d.shiftId))
+                    && getAfter(shiftPath(s, d.shiftId)).data.lastSale == sid))))
         && d.t == request.time
         && d.uid == request.auth.uid
         && d.by == myName(s)
@@ -557,6 +572,55 @@ service cloud.firestore {
         allow read: if isActiveMember(s) && (can(s, 'customersView') || can(s, 'reports'));
         allow create: if isActiveMember(s) && validPayment(s, id);
         allow update, delete: if false;
+      }
+
+      // ---------- cashier shifts ----------
+      match /shifts/{id} {
+        allow get, list: if isManager(s) || (isActiveMember(s) && resource.data.uid == request.auth.uid);
+        allow create: if isActiveMember(s) && !isManager(s)
+          && request.resource.data.keys().hasOnly(['uid','by','openingCash','cashSales','status','openedAt'])
+          && request.resource.data.keys().hasAll(['uid','by','openingCash','cashSales','status','openedAt'])
+          && request.resource.data.uid == request.auth.uid && request.resource.data.by == myName(s)
+          && request.resource.data.openingCash is number && request.resource.data.openingCash >= 0
+          && request.resource.data.cashSales == 0 && request.resource.data.status == 'open'
+          && request.resource.data.openedAt == request.time
+          && !exists(activeShiftPath(s, request.auth.uid))
+          && existsAfter(activeShiftPath(s, request.auth.uid))
+          && getAfter(activeShiftPath(s, request.auth.uid)).data.shiftId == id;
+        allow update: if isActiveMember(s) && !isManager(s) && resource.data.uid == request.auth.uid
+          && ((resource.data.status == 'open'
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['cashSales','lastSale'])
+                && request.resource.data.lastSale is string
+                && existsAfter(salePath(s, request.resource.data.lastSale))
+                && getAfter(salePath(s, request.resource.data.lastSale)).data.uid == request.auth.uid
+                && getAfter(salePath(s, request.resource.data.lastSale)).data.shiftId == id
+                && getAfter(salePath(s, request.resource.data.lastSale)).data.pay == 'cash'
+                && request.resource.data.cashSales == resource.data.cashSales + getAfter(salePath(s, request.resource.data.lastSale)).data.total)
+              || (resource.data.status == 'open'
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status','actualCash','expectedCash','closedAt'])
+                && request.resource.data.status == 'closed'
+                && request.resource.data.actualCash is number && request.resource.data.actualCash >= 0
+                && request.resource.data.expectedCash == resource.data.openingCash + resource.data.cashSales
+                && request.resource.data.closedAt == request.time
+                && exists(activeShiftPath(s, request.auth.uid))
+                && get(activeShiftPath(s, request.auth.uid)).data.shiftId == id
+                && !existsAfter(activeShiftPath(s, request.auth.uid))));
+        allow delete: if false;
+      }
+      match /activeShifts/{u} {
+        allow get: if isManager(s) || (isActiveMember(s) && request.auth.uid == u);
+        allow list: if isManager(s);
+        allow create: if isActiveMember(s) && request.auth.uid == u
+          && !exists(activeShiftPath(s, u))
+          && request.resource.data.keys().hasOnly(['shiftId']) && request.resource.data.keys().hasAll(['shiftId'])
+          && safeId(request.resource.data.shiftId)
+          && existsAfter(shiftPath(s, request.resource.data.shiftId))
+          && getAfter(shiftPath(s, request.resource.data.shiftId)).data.uid == u
+          && getAfter(shiftPath(s, request.resource.data.shiftId)).data.status == 'open';
+        allow delete: if isActiveMember(s) && request.auth.uid == u
+          && exists(shiftPath(s, resource.data.shiftId))
+          && getAfter(shiftPath(s, resource.data.shiftId)).data.status == 'closed';
+        allow update: if false;
       }
 
       // ---------- sales (immutable; total verified; cashier sees only their own) ----------
