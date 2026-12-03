@@ -390,7 +390,10 @@ test('SUCCESSFUL SALE: sale doc (with verified total) + movement + atomic stock 
 });
 
 test('CASHIER SHIFT: cannot sell without an open shift; close once; then open a new shift', async () => {
+  await assertSucceeds(getDocs(collection(mgrA(), 'shops/shopa/shifts')));
+  await assertFails(getDoc(D(cas1(), 'shops/shopa/shifts/sh_casA2')));
   const db = cas1();
+  await assertFails(setDoc(D(db, 'shops/shopa/shifts/second-open'), { uid: 'casA1', by: 'CAS1', openingCash: 0, cashSales: 0, status: 'open', openedAt: serverTimestamp() }));
   await assertFails(saleBatch(db, 'noShift', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { shiftId: 'missing' }).commit());
   const close = writeBatch(db);
   close.update(D(db, 'shops/shopa/shifts/sh_casA1'), { status: 'closed', actualCash: 97, expectedCash: 100, closedAt: serverTimestamp() });
