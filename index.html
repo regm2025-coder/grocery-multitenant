@@ -213,6 +213,24 @@ tfoot td{font-weight:800}
   <div class="empty hide" id="me">ما فيه فواتير في هذا اليوم</div>
 </section>
 
+<section id="shifts" class="panel hide">
+  <h2>الورديات</h2>
+  <div id="shiftCashier">
+    <div id="shiftStart" class="panel"><p class="hint">ابدأ الوردية قبل البيع، وسجّل المبلغ الموجود في الصندوق عند البداية.</p>
+      <label>الرصيد الافتتاحي للصندوق<input type="number" id="shiftOpeningCash" min="0" step="0.01" inputmode="decimal" value="0"></label>
+      <button class="btn" id="shiftStartBtn" style="margin-top:10px">بدء الوردية</button></div>
+    <div id="shiftActive" class="panel hide"><div class="stats">
+      <div class="stat"><small>الرصيد الافتتاحي</small><div id="shiftOpeningView">0</div></div>
+      <div class="stat"><small>المبيعات النقدية</small><div id="shiftCashSales">0</div></div>
+      <div class="stat big"><small>النقد المتوقع</small><div id="shiftExpected">0</div></div></div>
+      <label>النقد الفعلي الموجود في الصندوق<input type="number" id="shiftActualCash" min="0" step="0.01" inputmode="decimal" required></label>
+      <button class="btn" id="shiftCloseBtn" style="margin-top:10px">إغلاق الوردية</button></div>
+  </div>
+  <div id="shiftManager" class="hide"><p class="hint">سجل ورديات الكاشيرين في هذا المحل.</p></div>
+  <h2 style="margin-top:16px">سجل الورديات</h2><div id="shiftHistory"></div>
+  <div class="empty hide" id="shiftEmpty">لا توجد ورديات مسجلة</div>
+</section>
+
 <section id="ret" class="panel hide">
   <h2>المرتجعات (للمدير)</h2>
   <div class="filters"><label>تاريخ الفاتورة<input type="date" id="rday"></label></div>
@@ -284,7 +302,7 @@ function load(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}
 function save(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
 const SHOP_RE=/^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$/, USER_RE=/^[a-z0-9][a-z0-9._-]{1,30}$/, RESERVED=['admin','platform','root','system','test','null'];
 const authEmail=(u,s)=>u+'@'+s+'.pos.invalid';
-let CFG=null,auth=null,fs=null,F=null,uid='',shop='',role='',me=null,prods=[],costs={},cart={},tabNo='',unsubs=[],busy=false;
+let CFG=null,auth=null,fs=null,F=null,uid='',shop='',role='',me=null,prods=[],costs={},cart={},tabNo='',unsubs=[],busy=false,activeShift=null;
 const fmt=n=>(Math.round(n*100)/100).toLocaleString('en-US');
 const dayKey=d=>{const x=new Date(d);return x.getFullYear()+'-'+String(x.getMonth()+1).padStart(2,'0')+'-'+String(x.getDate()).padStart(2,'0')};
 const ms=t=>t&&t.toMillis?t.toMillis():(+t||0);
@@ -299,6 +317,7 @@ const stockOf=p=>p.qty|0;
 const linesOf=x=>Array.isArray(x.items)?x.items:Object.entries(x.items||{}).map(([pid,i])=>({pid,...i}));
 
 function addToCart(p){
+  if(role==='cashier'&&!activeShift){toast('ابدأ الوردية أولًا قبل البيع');return false}
   if((cart[p.id]||0)>=stockOf(p)){toast('المخزون ما يكفي: '+p.name);return false}
   if(!cart[p.id]&&Object.keys(cart).length>=100){toast('الفاتورة وصلت الحد الأقصى (100 صنف)');return false}
   cart[p.id]=(cart[p.id]||0)+1;drawCart();return true;
@@ -352,7 +371,7 @@ function drawCart(){
     pl.onclick=()=>{if(cart[id]>=stockOf(p)){toast('المخزون ما يكفي');return}cart[id]++;drawCart()};
     box.appendChild(r);
   });
-  $('sum').textContent=fmt(sum);$('pay').disabled=!sum||busy||!payMode||!can(payMode)||(payMode==='credit'&&!payCid);
+  $('sum').textContent=fmt(sum);$('pay').disabled=!sum||busy||!payMode||!can(payMode)||(payMode==='credit'&&!payCid)||(role==='cashier'&&!activeShift);
 }
 /* ---------- البيع ----------
  * كل فاتورة = وثيقة sales (مع الإجمالي) + وثيقة حركة مخزون لكل بند + خصم qty لكل صنف، في دفعة ذرّية واحدة.
@@ -403,7 +422,12 @@ const NET_ERR=['timeout','unavailable','deadline-exceeded','aborted','internal',
 async function sendSale(rec){
   const b=fs.batch();
   const credit=rec.pay==='credit';
-  b.set(fs.doc(sp('sales/'+rec.id)),{t:F.serverTimestamp(),uid,by:me.displayName,items:rec.items,n:rec.items.length,total:rec.total,pay:credit?'credit':'cash',...(credit?{cid:rec.cid}:{})});
+  const saleData={t:F.serverTimestamp(),uid,by:me.displayName,items:rec.items,n:rec.items.length,total:rec.total,pay:credit?'credit':'cash',...(credit?{cid:rec.cid}:{})};
+  if(role==='cashier'){
+    if(!rec.shiftId)throw {code:'permission-denied'};
+    saleData.shiftId=rec.shiftId;
+  }
+  b.set(fs.doc(sp('sales/'+rec.id)),saleData);
   if(credit){   // الدين يُسجَّل في نفس الدفعة الذرّية: خصم المخزون + الفاتورة + قيد دفتر + رصيد العميل
     b.set(fs.doc(sp('ledger/c_'+rec.id)),{cid:rec.cid,type:'credit',amount:rec.total,ref:rec.id,by:me.displayName,uid,t:F.serverTimestamp()});
     b.update(fs.doc(sp('customerAccounts/'+rec.cid)),{balance:F.increment(rec.total),lastEntry:'c_'+rec.id});
@@ -431,13 +455,13 @@ async function settle(rec){
 let flushing=false;
 function drawPend(){const n=uid?pend().length:0;$('pend').classList.toggle('hide',!n);$('pendt').textContent=n?('بانتظار التأكيد: '+n+' فاتورة'):''}
 async function flush(){
-  if(flushing||!uid||role==='root')return;flushing=true;let ok=0,denied=0,wait=0;
+  if(flushing||!uid||role==='root'||(role==='cashier'&&!activeShift))return;flushing=true;let ok=0,denied=0,wait=0;
   try{
     for(const rec of pend().slice()){
       const r=await settle(rec);
       if(r==='wait'){wait++;break}
       setPend(pend().filter(x=>x.id!==rec.id));
-      if(r==='ok')ok++;else{denied++;rec.items.forEach(l=>{cart[l.pid]=(cart[l.pid]||0)+l.q})}   // أعد البنود للسلة
+      if(r==='ok'){ok++;if(role==='cashier'&&rec.pay==='cash'&&activeShift&&rec.shiftId===activeShift.id)activeShift.cashSales=(Number(activeShift.cashSales)||0)+Number(rec.total||0)}else{denied++;rec.items.forEach(l=>{cart[l.pid]=(cart[l.pid]||0)+l.q})}   // أعد البنود للسلة
     }
   }finally{flushing=false;busy=false;drawPend();drawCart();drawProds()}
   if(denied)toast('تغيّر المخزون أو السعر من جهاز آخر. راجع الفاتورة وأعد المحاولة');
@@ -448,6 +472,7 @@ window.addEventListener('online',()=>flush());
 $('pendb').onclick=()=>flush();
 $('pay').onclick=async()=>{
   if(busy)return;
+  if(role==='cashier'&&!activeShift){toast('ابدأ الوردية أولًا قبل البيع');return}
   if(!payMode||!can(payMode)){toast('ليست لديك صلاحية هذا النوع من البيع');return}
   if(payMode==='credit'&&!payCid){toast('اختر العميل للبيع الآجل');return}
   const lines=[];
@@ -456,7 +481,7 @@ $('pay').onclick=async()=>{
     lines.push({pid:p.id,n:p.name,p:p.price,q:cart[id]})}
   if(!lines.length)return;
   const recs=[];for(let i=0;i<lines.length;i+=MAX_LINES){const items=lines.slice(i,i+MAX_LINES);
-    recs.push({id:fs.collection(sp('sales')).doc().id,items,total:sumLines(items),pay:payMode,...(payMode==='credit'?{cid:payCid}:{})})}
+    recs.push({id:fs.collection(sp('sales')).doc().id,items,total:sumLines(items),pay:payMode,...(payMode==='credit'?{cid:payCid}:{}),...(role==='cashier'?{shiftId:activeShift&&activeShift.id}:{})})}
   if(recs.length>1)toast('الفاتورة أكثر من '+MAX_LINES+' بنود، ستُسجَّل على '+recs.length+' فواتير');
   setPend(pend().concat(recs));       // يُحفظ قبل الإرسال
   cart={};busy=true;drawCart();drawPend();
@@ -924,10 +949,85 @@ $('camb').onclick=()=>openScan(c=>{handleCode(c);return true});
 $('pscan').onclick=()=>openScan(c=>{$('pcode').value=String(c).trim();beep(true);return false});
 $('codein').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();handleCode($('codein').value);$('codein').value=''}});
 
+async function loadActiveShift(){
+  activeShift=null;
+  if(role!=='cashier')return;
+  try{
+    const id=me&&me.activeShiftId;
+    if(id){const d=await fs.doc(sp('shifts/'+id)).get();if(d.exists&&d.data().status==='open'){const q=await fs.collection(sp('sales')).where('uid','==',uid).get();const cashSales=q.docs.reduce((n,x)=>{const v=x.data();return n+(v.shiftId===id&&v.pay==='cash'?Number(v.total||0):0)},0);activeShift={id,...d.data(),cashSales};}}
+  }catch(e){activeShift=null;}
+  drawCart();
+}
+function renderShiftPanel(){
+  const cashier=role==='cashier';
+  $('shiftCashier').classList.toggle('hide',!cashier);
+  $('shiftManager').classList.toggle('hide',role!=='manager');
+  $('shiftStart').classList.toggle('hide',!cashier||!!activeShift);
+  $('shiftActive').classList.toggle('hide',!cashier||!activeShift);
+  if(activeShift){
+    const expected=Number(activeShift.openingCash||0)+Number(activeShift.cashSales||0);
+    $('shiftOpeningView').textContent=fmt(activeShift.openingCash||0);
+    $('shiftCashSales').textContent=fmt(activeShift.cashSales||0);
+    $('shiftExpected').textContent=fmt(expected);
+  }
+}
+async function loadShifts(){
+  renderShiftPanel();$('shiftHistory').innerHTML='';$('shiftEmpty').classList.add('hide');
+  try{
+    const q=role==='manager'?await fs.collection(sp('shifts')).get():await fs.collection(sp('shifts')).where('uid','==',uid).get();
+    const rows=q.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>ms(b.openedAt)-ms(a.openedAt));
+    if(role==='manager'&&rows.some(x=>x.status==='open')){const sq=await fs.collection(sp('sales')).get(),totals={};sq.docs.forEach(d=>{const v=d.data();if(v.shiftId&&v.pay==='cash')totals[v.shiftId]=(totals[v.shiftId]||0)+Number(v.total||0)});rows.forEach(x=>{if(x.status==='open')x.cashSales=totals[x.id]||0});}
+    if(role==='cashier'&&activeShift){const x=rows.find(v=>v.id===activeShift.id);if(x)x.cashSales=activeShift.cashSales;renderShiftPanel();}
+    if(!rows.length){$('shiftEmpty').classList.remove('hide');return;}
+    rows.forEach(x=>{
+      const box=document.createElement('div');box.className='inv-card';
+      const title=document.createElement('div');title.className='h';
+      const who=document.createElement('span');who.textContent=(x.by||'كاشير')+' — '+(x.status==='open'?'مفتوحة':'مغلقة');
+      const date=document.createElement('small');date.textContent=x.openedAt&&x.openedAt.toDate?x.openedAt.toDate().toLocaleString('ar-YE'):'';
+      title.append(who,date);box.appendChild(title);
+      const expected=Number(x.openingCash||0)+Number(x.cashSales||0);
+      const info=document.createElement('p');info.className='hint';
+      info.textContent='الافتتاحي: '+fmt(x.openingCash||0)+' | المبيعات النقدية: '+fmt(x.cashSales||0)+' | المتوقع: '+fmt(x.expectedCash??expected);
+      box.appendChild(info);
+      if(x.status==='closed'){const d=Number(x.actualCash||0)-Number(x.expectedCash??expected);const diff=document.createElement('b');diff.textContent='الفعلي: '+fmt(x.actualCash||0)+' | الفرق: '+fmt(d)+' '+(d>0?'(زيادة)':d<0?'(عجز)':'(متطابق)');diff.className=d===0?'profit':d>0?'':'low';box.appendChild(diff);}
+      $('shiftHistory').appendChild(box);
+    });
+  }catch(e){toast('تعذر تحميل سجل الورديات');}
+}
+async function startShift(){
+  if(role!=='cashier'||activeShift)return;
+  const opening=Number($('shiftOpeningCash').value);
+  if(!Number.isFinite(opening)||opening<0){toast('أدخل رصيدًا افتتاحيًا صحيحًا');return;}
+  try{
+    const id=fs.collection(sp('shifts')).doc().id,b=fs.batch();
+    b.set(fs.doc(sp('shifts/'+id)),{uid,by:me.displayName,openingCash:opening,cashSales:0,status:'open',openedAt:F.serverTimestamp()});
+    b.update(fs.doc(sp('members/'+uid)),{activeShiftId:id});
+    await b.commit();me.activeShiftId=id;await loadActiveShift();await loadShifts();toast('بدأت الوردية. يمكنك البيع الآن');
+  }catch(e){toast(e&&e.code==='permission-denied'?'لديك وردية مفتوحة بالفعل أو لا يسمح النظام ببدئها':'تعذر بدء الوردية، تحقق من الاتصال');}
+}
+async function closeShift(){
+  if(role!=='cashier'||!activeShift)return;
+  if(busy||pend().length){toast('أكمل الفواتير المعلقة قبل إغلاق الوردية');return;}
+  const actualText=$('shiftActualCash').value.trim();
+  if(!actualText){toast('أدخل النقد الفعلي الموجود في الصندوق');return;}
+  const actual=Number(actualText);
+  if(!Number.isFinite(actual)||actual<0){toast('أدخل النقد الفعلي الموجود في الصندوق');return;}
+  const x=activeShift;
+  try{
+    const q=await fs.collection(sp('sales')).where('uid','==',uid).get();
+    const cashSales=q.docs.reduce((n,d)=>{const v=d.data();return n+(v.shiftId===x.id&&v.pay==='cash'?Number(v.total||0):0)},0);
+    const expected=Number(x.openingCash||0)+cashSales,b=fs.batch();
+    b.update(fs.doc(sp('shifts/'+x.id)),{status:'closed',cashSales,actualCash:actual,expectedCash:expected,closedAt:F.serverTimestamp()});
+    b.update(fs.doc(sp('members/'+uid)),{activeShiftId:null});
+    await b.commit();me.activeShiftId=null;activeShift=null;drawCart();renderShiftPanel();await loadShifts();const d=actual-expected;toast('أُغلقت الوردية. الفرق: '+fmt(d)+(d>0?' زيادة':d<0?' عجز':' دون فرق'));
+  }catch(e){toast('تعذر إغلاق الوردية، حدّث الصفحة وأعد المحاولة');}
+}
+$('shiftStartBtn').onclick=startShift;
+$('shiftCloseBtn').onclick=closeShift;
 /* ---------- التبويبات حسب الدور ---------- */
 function TABS_NOW(){
-  if(role==='manager')return [['sell','البيع'],['inv','المخزون'],['rep','التقارير'],['ret','المرتجعات'],['cust','العملاء'],['perm','الصلاحيات'],['log','السجل'],['acc','الحسابات']];
-  if(role==='cashier'){const t=[['sell','البيع'],['mine','فواتيري']];if(can('reports'))t.push(['rep','التقارير']);if(custReadable())t.push(['cust','العملاء']);return t}
+  if(role==='manager')return [['sell','البيع'],['inv','المخزون'],['rep','التقارير'],['ret','المرتجعات'],['cust','العملاء'],['shifts','الورديات'],['perm','الصلاحيات'],['log','السجل'],['acc','الحسابات']];
+  if(role==='cashier'){const t=[['sell','البيع'],['mine','فواتيري'],['shifts','الوردية']];if(can('reports'))t.push(['rep','التقارير']);if(custReadable())t.push(['cust','العملاء']);return t}
   return [['shops','المحلات']];
 }
 function buildTabs(){
@@ -939,7 +1039,7 @@ function buildTabs(){
 }
 function tab(id){
   tabNo=id;
-  ['sell','inv','rep','mine','ret','log','acc','shops','cust','perm'].forEach(s=>$(s).classList.toggle('hide',s!==id));
+  ['sell','inv','rep','mine','ret','log','acc','shops','cust','perm','shifts'].forEach(s=>$(s).classList.toggle('hide',s!==id));
   [...$('tabsbar').children].forEach(b=>b.classList.toggle('on',b.dataset.t===id));
   if(id==='rep'){if(!$('day').value)$('day').value=dayKey(Date.now());loadRep()}
   if(id==='ret'){if(!$('rday').value)$('rday').value=dayKey(Date.now());loadRet()}
@@ -948,6 +1048,7 @@ function tab(id){
   if(id==='acc')loadAcc();
   if(id==='cust')loadCust();
   if(id==='perm')loadPerm();
+  if(id==='shifts')loadShifts();
   if(id==='shops')loadShops();
   refresh();
 }
@@ -961,12 +1062,12 @@ function refresh(){
 
 /* ---------- الدخول ---------- */
 function showGate(which){
-  ['sell','inv','rep','mine','ret','log','acc','shops','cust','perm'].forEach(id=>$(id).classList.add('hide'));
+  ['sell','inv','rep','mine','ret','log','acc','shops','cust','perm','shifts'].forEach(id=>$(id).classList.add('hide'));
   $('tabsbar').classList.add('hide');$('out').classList.add('hide');$('st').textContent='';
   $('gate').classList.remove('hide');
   ['setup','login','chg'].forEach(x=>$(x).classList.toggle('hide',x!==which));
 }
-function resetState(){unsubs.forEach(f=>f());unsubs=[];costUnsub=null;custUnsub=null;perms={};custs=[];accts={};payMode='cash';payCid='';uid='';shop='';role='';me=null;prods=[];costs={};cart={};repSales=[];repRets=[];legacyCost={};busy=false;if($('pend'))$('pend').classList.add('hide')}
+function resetState(){unsubs.forEach(f=>f());unsubs=[];costUnsub=null;custUnsub=null;perms={};custs=[];accts={};payMode='cash';payCid='';uid='';shop='';role='';me=null;prods=[];costs={};cart={};activeShift=null;repSales=[];repRets=[];legacyCost={};busy=false;if($('pend'))$('pend').classList.add('hide')}
 async function enter(u){
   // الإيميل المشتق: username@shopcode.pos.invalid
   const m=(u.email||'').match(/^([^@]+)@([^.]+(?:\.[^.]+)*)\.pos\.invalid$/);
@@ -988,6 +1089,7 @@ async function enter(u){
   $('gate').classList.add('hide');$('out').classList.remove('hide');
   $('st').textContent='● '+me.displayName;
   buildTabs();
+  await loadActiveShift();
   if(role!=='root'){
     unsubs.push(fs.collection(sp('products')).onSnapshot(s=>{prods=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>ms(a.updatedAt)-ms(b.updatedAt));refresh()},fail));
     if(role==='manager'){syncListeners();drawPaySel()}

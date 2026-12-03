@@ -33,6 +33,12 @@ async function seed() {
     const perm = (s, uid, o = {}) => mk(`shops/${s}/perms/${uid}`, { cash: true, credit: false, customersEdit: false, customersView: false,
       payments: false, profits: false, reports: false, closeAccount: false, ...o });
     await perm('shopa', 'casA1'); await perm('shopa', 'casA2'); await perm('shopa', 'casOff'); await perm('shopb', 'casB');
+    const shift = (shop, uid, by) => Promise.all([
+      mk(`shops/${shop}/shifts/sh_${uid}`, { uid, by, openingCash: 100, cashSales: 0, status: 'open', openedAt: T }),
+      updateDoc(doc(db, `shops/${shop}/members/${uid}`), { activeShiftId: `sh_${uid}` })
+    ]);
+    await shift('shopa', 'casA1', 'CAS1'); await shift('shopa', 'casA2', 'CAS2');
+    await shift('shopa', 'casOff', 'OFF'); await shift('shopb', 'casB', 'CASB');
     const cust = (id, o = {}, bal = 0) => Promise.all([
       mk(`shops/shopa/customers/${id}`, { name: 'عميل ' + id, creditEnabled: true, closed: false, updatedAt: T, createdAt: T, ...o }),
       mk(`shops/shopa/customerAccounts/${id}`, { balance: bal, lastEntry: 'seed' })]);
@@ -67,10 +73,13 @@ function saleBatch(db, saleId, uid, by, lines, over = {}) {
   const items = over.items ?? lines.map(l => ({ pid: l.pid, n: l.n ?? l.pid, p: l.p, q: l.q }));
   let total = 0; items.forEach(l => { total += l.p * l.q; });
   const tot = over.total ?? total;
-  b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'cash', ...(over.sale || {}) });
+  const cashier = uid.startsWith('cas');
+  const shiftId = over.shiftId ?? (cashier ? `sh_${uid}` : null);
+  const shiftFields = cashier ? { shiftId } : {};
+  b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'cash', ...shiftFields, ...(over.sale || {}) });
   if (over.credit) {   // credit sale: sale.pay='credit' + ledger entry + account balance, all in the same batch
     const cid = over.credit;
-    b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'credit', cid, ...(over.sale || {}) });
+    b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'credit', cid, ...shiftFields, ...(over.sale || {}) });
     if (!over.noLedger) b.set(D(db, `shops/shopa/ledger/c_${saleId}`), { cid, type: 'credit', amount: over.ledgerAmt ?? tot, ref: saleId, by, uid, t: serverTimestamp() });
     if (!over.noAccount) b.update(D(db, `shops/shopa/customerAccounts/${cid}`), { balance: increment(over.balDelta ?? tot), lastEntry: `c_${saleId}` });
   }
@@ -376,6 +385,26 @@ test('SUCCESSFUL SALE: sale doc (with verified total) + movement + atomic stock 
   eq(await qtyOf('p1'), 3, 'p1 qty'); eq(await qtyOf('p2'), 17, 'p2 qty');
   eq(await exists('shops/shopa/stockMoves/sA_p1'), true, 'move p1'); eq(await exists('shops/shopa/stockMoves/sA_p2'), true, 'move p2');
   const s = await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/sales/sA'))); eq(s.data().total, 32, 'total'); eq(s.data().n, 2, 'n');
+  eq(s.data().shiftId, 'sh_casA1', 'sale shift link');
+  const sh = await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/shifts/sh_casA1'))); eq(sh.data().cashSales, 0, 'shift sales total is finalized at close');
+});
+
+test('CASHIER SHIFT: cannot sell without an open shift; close once; then open a new shift', async () => {
+  await assertSucceeds(getDocs(collection(mgrA(), 'shops/shopa/shifts')));
+  await assertFails(getDoc(D(cas1(), 'shops/shopa/shifts/sh_casA2')));
+  const db = cas1();
+  await assertFails(setDoc(D(db, 'shops/shopa/shifts/second-open'), { uid: 'casA1', by: 'CAS1', openingCash: 0, cashSales: 0, status: 'open', openedAt: serverTimestamp() }));
+  await assertFails(saleBatch(db, 'noShift', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { shiftId: 'missing' }).commit());
+  const close = writeBatch(db);
+  close.update(D(db, 'shops/shopa/shifts/sh_casA1'), { status: 'closed', actualCash: 97, expectedCash: 100, closedAt: serverTimestamp() });
+  close.update(D(db, 'shops/shopa/members/casA1'), { activeShiftId: null });
+  await assertSucceeds(close.commit());
+  await assertFails(saleBatch(db, 'closedShiftSale', 'casA1', 'CAS1', [{ ...P1, q: 1 }]).commit());
+  const reopen = writeBatch(db);
+  reopen.set(D(db, 'shops/shopa/shifts/sh2_casA1'), { uid: 'casA1', by: 'CAS1', openingCash: 25, cashSales: 0, status: 'open', openedAt: serverTimestamp() });
+  reopen.update(D(db, 'shops/shopa/members/casA1'), { activeShiftId: 'sh2_casA1' });
+  await assertSucceeds(reopen.commit());
+  await assertSucceeds(saleBatch(db, 'afterReopen', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { shiftId: 'sh2_casA1' }).commit());
 });
 test('SALE LARGER THAN STOCK is refused as a whole (nothing written)', async () => {
   await assertFails(saleBatch(cas1(), 'sBig', 'casA1', 'CAS1', [{ ...P1, q: 6 }]).commit());          // stock is 5
