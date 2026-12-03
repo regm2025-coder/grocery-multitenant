@@ -9,7 +9,8 @@ const seed = () => {
   const ts = { ms: 1 }; const m = (s, uid, un, role, over = {}) => [`shops/${s}/members/${uid}`, { username: un, displayName: un.toUpperCase(), role, active: true, authEmail: E(un, s), mustChangePassword: false, ...over }];
   const docs = Object.fromEntries([
     ['admins/root', { x: 1 }], ['shops/shopa', { name: 'بقالة أ', active: true }], ['shops/shopb', { name: 'بقالة ب', active: true }],
-    m('shopa', 'mgrA', 'mgra', 'manager'), m('shopa', 'casA1', 'cas1', 'cashier'),
+    m('shopa', 'mgrA', 'mgra', 'manager'), m('shopa', 'casA1', 'cas1', 'cashier', { activeShiftId: 'shift-casA1' }),
+    ['shops/shopa/shifts/shift-casA1', { uid: 'casA1', by: 'CAS1', openingCash: 100, cashSales: 0, status: 'open', openedAt: { ms: 1 } }],
     m('shopa', 'casNew', 'newb', 'cashier', { mustChangePassword: true }),
     ['shops/shopa/products/p1', { name: 'رز', code: '111', price: 10, qty: 5, active: true }],
     ['shops/shopa/products/p2', { name: 'سكر', code: '222', price: 4, qty: 1, active: true }],
@@ -53,7 +54,7 @@ const seed = () => {
   // 2) cashier: UI + reads + sale
   await login(p, 'shopa', 'cas1', 'caspass12');
   const tabs = await p.$$eval('#tabsbar button', b => b.map(x => x.textContent));
-  ok(JSON.stringify(tabs) === JSON.stringify(['البيع', 'فواتيري']), 'cashier tabs = [sell, my invoices] only: ' + tabs);
+  ok(JSON.stringify(tabs) === JSON.stringify(['البيع', 'فواتيري', 'الوردية']), 'cashier tabs include sales, own invoices and shift: ' + tabs);
   const html = await p.content();
   ok(!/سعر التكلفة|الفائدة|إجمالي التكلفة/.test(await p.evaluate(() => document.body.innerText)), 'cashier page text has no cost/profit wording');
   ok(await p.$eval('#inv', e => e.classList.contains('hide')) && await p.$eval('#rep', e => e.classList.contains('hide')), 'inventory & reports sections hidden for cashier');
@@ -103,7 +104,9 @@ const seed = () => {
 
   // 3) manager: sees cost & profit; creates a cashier
   await p.click('#out'); await login(p, 'shopa', 'mgra', 'mgrpass12');
-  const mt = await p.$$eval('#tabsbar button', b => b.map(x => x.textContent)); ok(mt.includes('التقارير') && mt.includes('المخزون') && mt.includes('الحسابات'), 'manager tabs: ' + mt);
+  const mt = await p.$eval('#tabsbar button', b => b.map(x => x.textContent)); ok(mt.includes('التقارير') && mt.includes('المخزون') && mt.includes('الحسابات') && mt.includes('الورديات'), 'manager tabs include shift history: ' + mt);
+  await p.click('#tabsbar button >> text=الورديات'); await p.waitForTimeout(250);
+  ok((await p.textContent('#shiftHistory')).includes('CAS1'), 'manager can view cashier shift history');
   await p.click('#tabsbar button >> text=التقارير'); await p.waitForTimeout(400);
   const day = await p.$eval('#day', e => e.value); ok(!!day, 'report date defaults to today');
   // expected figures computed independently from the stored sales: cost of رز = 7 (history), others have no cost record
