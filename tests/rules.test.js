@@ -73,15 +73,16 @@ function saleBatch(db, saleId, uid, by, lines, over = {}) {
   const items = over.items ?? lines.map(l => ({ pid: l.pid, n: l.n ?? l.pid, p: l.p, q: l.q }));
   let total = 0; items.forEach(l => { total += l.p * l.q; });
   const tot = over.total ?? total;
-  const shiftId = over.shiftId ?? `sh_${uid}`;
-  b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'cash', shiftId, ...(over.sale || {}) });
+  const cashier = uid.startsWith('cas');
+  const shiftId = over.shiftId ?? (cashier ? `sh_${uid}` : null);
+  const shiftFields = cashier ? { shiftId } : {};
+  b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'cash', ...shiftFields, ...(over.sale || {}) });
   if (over.credit) {   // credit sale: sale.pay='credit' + ledger entry + account balance, all in the same batch
     const cid = over.credit;
-    b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'credit', cid, shiftId, ...(over.sale || {}) });
+    b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'credit', cid, ...shiftFields, ...(over.sale || {}) });
     if (!over.noLedger) b.set(D(db, `shops/shopa/ledger/c_${saleId}`), { cid, type: 'credit', amount: over.ledgerAmt ?? tot, ref: saleId, by, uid, t: serverTimestamp() });
     if (!over.noAccount) b.update(D(db, `shops/shopa/customerAccounts/${cid}`), { balance: increment(over.balDelta ?? tot), lastEntry: `c_${saleId}` });
   }
-  if (!over.credit) b.update(D(db, `shops/shopa/shifts/${shiftId}`), { cashSales: increment(tot), lastSale: saleId });
   lines.forEach((l, i) => {
     if (!over.skipMove?.includes(l.pid))
       b.set(D(db, `shops/shopa/stockMoves/${saleId}_${l.pid}`), { pid: l.pid, name: l.n ?? l.pid, delta: -(over.moveQ?.[l.pid] ?? l.q), reason: 'sale', ref: saleId, line: i, by, uid, t: serverTimestamp() });
@@ -385,7 +386,7 @@ test('SUCCESSFUL SALE: sale doc (with verified total) + movement + atomic stock 
   eq(await exists('shops/shopa/stockMoves/sA_p1'), true, 'move p1'); eq(await exists('shops/shopa/stockMoves/sA_p2'), true, 'move p2');
   const s = await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/sales/sA'))); eq(s.data().total, 32, 'total'); eq(s.data().n, 2, 'n');
   eq(s.data().shiftId, 'sh_casA1', 'sale shift link');
-  const sh = await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/shifts/sh_casA1'))); eq(sh.data().cashSales, 32, 'shift cash sales');
+  const sh = await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/shifts/sh_casA1'))); eq(sh.data().cashSales, 0, 'shift sales total is finalized at close');
 });
 
 test('CASHIER SHIFT: cannot sell without an open shift; close once; then open a new shift', async () => {
