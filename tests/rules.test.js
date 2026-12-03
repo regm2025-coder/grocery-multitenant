@@ -35,7 +35,7 @@ async function seed() {
     await perm('shopa', 'casA1'); await perm('shopa', 'casA2'); await perm('shopa', 'casOff'); await perm('shopb', 'casB');
     const shift = (shop, uid, by) => Promise.all([
       mk(`shops/${shop}/shifts/sh_${uid}`, { uid, by, openingCash: 100, cashSales: 0, status: 'open', openedAt: T }),
-      mk(`shops/${shop}/activeShifts/${uid}`, { shiftId: `sh_${uid}` })
+      updateDoc(doc(db, `shops/${shop}/members/${uid}`), { activeShiftId: `sh_${uid}` })
     ]);
     await shift('shopa', 'casA1', 'CAS1'); await shift('shopa', 'casA2', 'CAS2');
     await shift('shopa', 'casOff', 'OFF'); await shift('shopb', 'casB', 'CASB');
@@ -397,12 +397,12 @@ test('CASHIER SHIFT: cannot sell without an open shift; close once; then open a 
   await assertFails(saleBatch(db, 'noShift', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { shiftId: 'missing' }).commit());
   const close = writeBatch(db);
   close.update(D(db, 'shops/shopa/shifts/sh_casA1'), { status: 'closed', actualCash: 97, expectedCash: 100, closedAt: serverTimestamp() });
-  close.delete(D(db, 'shops/shopa/activeShifts/casA1'));
+  close.update(D(db, 'shops/shopa/members/casA1'), { activeShiftId: null });
   await assertSucceeds(close.commit());
   await assertFails(saleBatch(db, 'closedShiftSale', 'casA1', 'CAS1', [{ ...P1, q: 1 }]).commit());
   const reopen = writeBatch(db);
   reopen.set(D(db, 'shops/shopa/shifts/sh2_casA1'), { uid: 'casA1', by: 'CAS1', openingCash: 25, cashSales: 0, status: 'open', openedAt: serverTimestamp() });
-  reopen.set(D(db, 'shops/shopa/activeShifts/casA1'), { shiftId: 'sh2_casA1' });
+  reopen.update(D(db, 'shops/shopa/members/casA1'), { activeShiftId: 'sh2_casA1' });
   await assertSucceeds(reopen.commit());
   await assertSucceeds(saleBatch(db, 'afterReopen', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { shiftId: 'sh2_casA1' }).commit());
 });
