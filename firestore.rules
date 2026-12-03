@@ -288,10 +288,6 @@ service cloud.firestore {
     }
     function slotAmt(it, i) { return i < it.size() ? it[i].p * it[i].q : 0; }
 
-    function cashierHasOpenShift(s, d) {
-      return get(memberPath(s, request.auth.uid)).data.activeShiftId == d.shiftId;
-    }
-
     // Sales carry NO cost. total is VERIFIED against the lines; prices are verified by the stock decrement
     // (it must equal the product's current price). Immutable once written.
     function validSale(s, sid) {
@@ -301,8 +297,7 @@ service cloud.firestore {
         && hasKeys(['t','uid','by','items','n','total','pay'])
         && ((d.pay == 'cash' && !('cid' in d) && can(s, 'cash'))
             || (d.pay == 'credit' && safeId(d.cid) && can(s, 'credit') && existsAfter(ledgerPath(s, 'c_' + sid))))
-        && ((isManager(s) && !('shiftId' in d))
-            || (!isManager(s) && d.shiftId is string && safeId(d.shiftId) && cashierHasOpenShift(s, d)))
+        && (isManager(s) ? !('shiftId' in d) : get(memberPath(s, request.auth.uid)).data.activeShiftId == d.shiftId)
         && d.t == request.time
         && d.uid == request.auth.uid
         && d.by == myName(s)
