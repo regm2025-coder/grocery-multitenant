@@ -384,6 +384,23 @@ test('SUCCESSFUL SALE: sale doc (with verified total) + movement + atomic stock 
   eq(await qtyOf('p1'), 3, 'p1 qty'); eq(await qtyOf('p2'), 17, 'p2 qty');
   eq(await exists('shops/shopa/stockMoves/sA_p1'), true, 'move p1'); eq(await exists('shops/shopa/stockMoves/sA_p2'), true, 'move p2');
   const s = await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/sales/sA'))); eq(s.data().total, 32, 'total'); eq(s.data().n, 2, 'n');
+  eq(s.data().shiftId, 'sh_casA1', 'sale shift link');
+  const sh = await assertSucceeds(getDoc(D(cas1(), 'shops/shopa/shifts/sh_casA1'))); eq(sh.data().cashSales, 32, 'shift cash sales');
+});
+
+test('CASHIER SHIFT: cannot sell without an open shift; close once; then open a new shift', async () => {
+  const db = cas1();
+  await assertFails(saleBatch(db, 'noShift', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { shiftId: 'missing' }).commit());
+  const close = writeBatch(db);
+  close.update(D(db, 'shops/shopa/shifts/sh_casA1'), { status: 'closed', actualCash: 97, expectedCash: 100, closedAt: serverTimestamp() });
+  close.delete(D(db, 'shops/shopa/activeShifts/casA1'));
+  await assertSucceeds(close.commit());
+  await assertFails(saleBatch(db, 'closedShiftSale', 'casA1', 'CAS1', [{ ...P1, q: 1 }]).commit());
+  const reopen = writeBatch(db);
+  reopen.set(D(db, 'shops/shopa/shifts/sh2_casA1'), { uid: 'casA1', by: 'CAS1', openingCash: 25, cashSales: 0, status: 'open', openedAt: serverTimestamp() });
+  reopen.set(D(db, 'shops/shopa/activeShifts/casA1'), { shiftId: 'sh2_casA1' });
+  await assertSucceeds(reopen.commit());
+  await assertSucceeds(saleBatch(db, 'afterReopen', 'casA1', 'CAS1', [{ ...P1, q: 1 }], { shiftId: 'sh2_casA1' }).commit());
 });
 test('SALE LARGER THAN STOCK is refused as a whole (nothing written)', async () => {
   await assertFails(saleBatch(cas1(), 'sBig', 'casA1', 'CAS1', [{ ...P1, q: 6 }]).commit());          // stock is 5
