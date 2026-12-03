@@ -993,7 +993,7 @@ test('SHIFT CLOSE: expected cash comes from the server counter; a client-supplie
   await assertSucceeds(saleBatch(db, 'c1', 'casA1', 'CAS1', [{ ...P1, q: 2 }]).commit());                              // counter 20, expected 120
   await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 100 }).commit());                         // ignores the counter
   await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { cashSales: 0, expectedCash: 100 }).commit());           // rewrites the counter to hide sales
-  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { cashSales: 20, expectedCash: 120 }).commit());          // v2: counter is not a client field
+  await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { cashSales: 30, expectedCash: 130 }).commit());          // v2: counter is not a client field (even with a consistent expected)
   await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 120, actualCash: -1 }).commit());
   await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 120, actualCash: 'a' }).commit());
   await assertFails(closeShiftBatch(db, 'casA1', 'sh_casA1', { expectedCash: 120, status: 'open' }).commit());
