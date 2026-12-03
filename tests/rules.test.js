@@ -33,6 +33,12 @@ async function seed() {
     const perm = (s, uid, o = {}) => mk(`shops/${s}/perms/${uid}`, { cash: true, credit: false, customersEdit: false, customersView: false,
       payments: false, profits: false, reports: false, closeAccount: false, ...o });
     await perm('shopa', 'casA1'); await perm('shopa', 'casA2'); await perm('shopa', 'casOff'); await perm('shopb', 'casB');
+    const shift = (shop, uid, by) => Promise.all([
+      mk(`shops/${shop}/shifts/sh_${uid}`, { uid, by, openingCash: 100, cashSales: 0, status: 'open', openedAt: T }),
+      mk(`shops/${shop}/activeShifts/${uid}`, { shiftId: `sh_${uid}` })
+    ]);
+    await shift('shopa', 'casA1', 'CAS1'); await shift('shopa', 'casA2', 'CAS2');
+    await shift('shopa', 'casOff', 'OFF'); await shift('shopb', 'casB', 'CASB');
     const cust = (id, o = {}, bal = 0) => Promise.all([
       mk(`shops/shopa/customers/${id}`, { name: 'عميل ' + id, creditEnabled: true, closed: false, updatedAt: T, createdAt: T, ...o }),
       mk(`shops/shopa/customerAccounts/${id}`, { balance: bal, lastEntry: 'seed' })]);
@@ -67,13 +73,15 @@ function saleBatch(db, saleId, uid, by, lines, over = {}) {
   const items = over.items ?? lines.map(l => ({ pid: l.pid, n: l.n ?? l.pid, p: l.p, q: l.q }));
   let total = 0; items.forEach(l => { total += l.p * l.q; });
   const tot = over.total ?? total;
-  b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'cash', ...(over.sale || {}) });
+  const shiftId = over.shiftId ?? `sh_${uid}`;
+  b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'cash', shiftId, ...(over.sale || {}) });
   if (over.credit) {   // credit sale: sale.pay='credit' + ledger entry + account balance, all in the same batch
     const cid = over.credit;
-    b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'credit', cid, ...(over.sale || {}) });
+    b.set(D(db, `shops/shopa/sales/${saleId}`), { t: serverTimestamp(), uid, by, items, n: items.length, total: tot, pay: 'credit', cid, shiftId, ...(over.sale || {}) });
     if (!over.noLedger) b.set(D(db, `shops/shopa/ledger/c_${saleId}`), { cid, type: 'credit', amount: over.ledgerAmt ?? tot, ref: saleId, by, uid, t: serverTimestamp() });
     if (!over.noAccount) b.update(D(db, `shops/shopa/customerAccounts/${cid}`), { balance: increment(over.balDelta ?? tot), lastEntry: `c_${saleId}` });
   }
+  if (!over.credit) b.update(D(db, `shops/shopa/shifts/${shiftId}`), { cashSales: increment(tot), lastSale: saleId });
   lines.forEach((l, i) => {
     if (!over.skipMove?.includes(l.pid))
       b.set(D(db, `shops/shopa/stockMoves/${saleId}_${l.pid}`), { pid: l.pid, name: l.n ?? l.pid, delta: -(over.moveQ?.[l.pid] ?? l.q), reason: 'sale', ref: saleId, line: i, by, uid, t: serverTimestamp() });
