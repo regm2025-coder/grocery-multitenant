@@ -274,5 +274,36 @@ const seed = () => {
   ok(!(await p.$eval('#pay', e => e.disabled)), 'selling works again on the new shift');
   ok(p.errs.length === 0, 'no JS errors (shifts): ' + p.errs.join('|'));
 
+  // 10) P0: cash debt collection enters the shift; credit-sale return cuts the debt; cash refund from a shift; manager force-close
+  p = await open(); await login(p, 'shopa', 'cas1', 'caspass12');
+  await p.evaluate(x => window.__setDoc('shops/shopa/perms/casA1', x), { cash: true, credit: false, customersEdit: false, customersView: true, payments: true, profits: false, reports: false, closeAccount: false }); await p.waitForTimeout(200);
+  await p.click('#tabsbar button >> text=العملاء'); await p.waitForTimeout(300);
+  await p.evaluate(() => { window.__payAmt = '5'; }); await p.locator('#clist .inv-card', { hasText: 'أبو سعد' }).locator('button', { hasText: 'تسجيل دفعة' }).click(); await p.waitForTimeout(400);
+  st = await store(p); const cpay = Object.entries(st.docs).find(([k]) => k.startsWith('shops/shopa/payments/')); const cpid = cpay && cpay[0].split('/').pop(); const csh = st.docs['shops/shopa/shifts/shift-casA1'];
+  ok(cpay && cpay[1].method === 'cash' && cpay[1].shiftId === 'shift-casA1' && csh.cashIn === 5 && csh.lastIn === cpid && st.docs['shops/shopa/customerAccounts/k1'].balance === 15, 'cashier cash collection: payment carries method+shiftId, shift cashIn +5 with marker, debt 20 -> 15');
+  await p.click('#tabsbar button >> text=الوردية'); await p.waitForTimeout(250);
+  ok((await p.textContent('#shiftExpected')).replace(/,/g, '') === '105' && (await p.textContent('#shiftCashIn')).replace(/,/g, '') === '5', 'shift panel: expected = 100 + 0 sales + 5 collected');
+  await p.fill('#shiftActualCash', '105'); await p.click('#shiftCloseBtn'); await p.waitForTimeout(400);
+  st = await store(p); ok(st.docs['shops/shopa/shifts/shift-casA1'].expectedCash === 105 && st.docs['shops/shopa/shifts/shift-casA1'].status === 'closed', 'closing counts the collected cash in expectedCash (105)');
+  await p.click('#tabsbar button >> text=العملاء').catch(() => { }); await p.evaluate(() => { window.__payAmt = '5'; });
+  const wb = await p.evaluate(() => window.__store.writes.length); await p.evaluate(() => payFor({ id: 'k1', name: 'أبو سعد' }, 15)); await p.waitForTimeout(300);
+  ok((await p.evaluate(() => window.__store.writes.length)) === wb && (await p.$eval('#toast', e => e.textContent)).includes('ابدأ وردية'), 'cashier without an open shift cannot record a payment (nothing written)');
+
+  // manager: credit sale return cuts the debt (ledger r_<id>), cash refund from the open shift, force-close with audit
+  p = await open(); await login(p, 'shopa', 'mgra', 'mgrpass12');
+  const now = Date.now(); await p.evaluate(t => window.__setDoc('shops/shopa/sales/cs1', { items: [{ pid: 'p1', n: 'رز', q: 2, p: 10 }], total: 20, pay: 'credit', cid: 'k1', by: 'CAS1', uid: 'casA1', t: firebase.firestore.Timestamp.fromMillis(t), shiftId: 'shift-casA1' }), now);
+  await p.click('#tabsbar button >> text=المرتجعات'); await p.waitForTimeout(400);
+  await p.click('#rlist .inv-card:has-text("CAS1") button >> nth=0'); await p.waitForTimeout(500);
+  st = await store(p); const rk = Object.keys(st.docs).find(k => k.startsWith('shops/shopa/returns/')); const rr = rk && rk.split('/').pop();
+  ok(rr && st.docs[rk].debtCredit === 10 && st.docs[rk].cashRefund === 0 && !('shiftId' in st.docs[rk]), 'credit return: debtCredit 10, cashRefund 0, no shift');
+  ok(st.docs['shops/shopa/ledger/r_' + rr] && st.docs['shops/shopa/ledger/r_' + rr].type === 'return' && st.docs['shops/shopa/ledger/r_' + rr].amount === 10 && st.docs['shops/shopa/customerAccounts/k1'].balance === 10 && st.docs['shops/shopa/customerAccounts/k1'].lastEntry === 'r_' + rr, 'credit return: settlement ledger entry + debt 20 -> 10 (once)');
+  await p.click('#tabsbar button >> text=الورديات'); await p.waitForTimeout(300);
+  await p.locator('#shiftHistory .inv-card', { hasText: 'CAS1' }).locator('button', { hasText: 'إغلاق إداري' }).click(); await p.waitForTimeout(500);
+  st = await store(p); const fsh = st.docs['shops/shopa/shifts/shift-casA1']; const fa = Object.values(st.docs).find(v => v.kind === 'shift-force-close');
+  ok(fsh.status === 'closed' && fsh.forced === true && fsh.closedBy === 'mgrA' && fsh.expectedCash === 100 && fsh.actualCash === 100 && st.docs['shops/shopa/members/casA1'].activeShiftId === null, 'manager force-close: shift closed+forced, pointer cleared');
+  ok(fa && fa.target === 'casA1' && fa.detail.shift === 'shift-casA1' && fa.by === 'MGRA' && st.docs['shops/shopa/members/casA1'].lastAudit && st.docs['shops/shopa/audit/' + st.docs['shops/shopa/members/casA1'].lastAudit].kind === 'shift-force-close', 'force-close is written to the audit log and referenced by the member doc');
+  ok((await p.textContent('#shiftHistory')).includes('أُغلقت إداريًا'), 'history marks the shift as closed by the manager');
+  ok(p.errs.length === 0, 'no JS errors (P0 flows): ' + p.errs.join('|'));
+
   await br.close(); srv.close(); console.log(fails ? `\n${fails} FAILED` : '\nALL UI SMOKE CHECKS PASSED'); process.exit(fails ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(2); });

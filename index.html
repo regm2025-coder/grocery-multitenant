@@ -222,6 +222,8 @@ tfoot td{font-weight:800}
     <div id="shiftActive" class="panel hide"><div class="stats">
       <div class="stat"><small>الرصيد الافتتاحي</small><div id="shiftOpeningView">0</div></div>
       <div class="stat"><small>المبيعات النقدية</small><div id="shiftCashSales">0</div></div>
+      <div class="stat"><small>تحصيل ديون نقدي</small><div id="shiftCashIn">0</div></div>
+      <div class="stat"><small>مرتجعات نقدية</small><div id="shiftCashRefunds">0</div></div>
       <div class="stat big"><small>النقد المتوقع</small><div id="shiftExpected">0</div></div></div>
       <label>النقد الفعلي الموجود في الصندوق<input type="number" id="shiftActualCash" min="0" step="0.01" inputmode="decimal" required></label>
       <button class="btn" id="shiftCloseBtn" style="margin-top:10px">إغلاق الوردية</button></div>
@@ -716,17 +718,32 @@ async function doReturn(sale,i){
   const l=linesOf(sale)[i],srRef=fs.doc(sp('saleReturns/'+sale.id+'_'+l.pid));
   const prev=await srRef.get(),done=prev.exists?prev.data().q:0,avail=l.q-done;
   if(avail<=0){toast('أُرجعت كامل الكمية');return}
-  const rv=await askForm({title:'إرجاع صنف',msg:l.n+' — المتاح للإرجاع '+avail,icon:'↩',ok:'تأكيد الإرجاع',fields:[
+  const isCredit=sale.pay==='credit';
+  let shifts=[];                                   // الورديات المفتوحة (نسخة v2) كمصدر محتمل للنقد المسترد
+  try{const sq=await fs.collection(sp('shifts')).where('status','==','open').get();shifts=sq.docs.map(d=>({id:d.id,...d.data()})).filter(x=>x.v===2)}catch(e){}
+  const opts=[['','من المدير (خارج صندوق الوردية)'],...shifts.map(x=>[x.id,'من صندوق '+(x.by||'كاشير')+' (المتوقع '+fmt(Number(x.openingCash||0)+Number(x.cashSales||0)+Number(x.cashIn||0)-Number(x.cashRefunds||0))+')'])];
+  const rv=await askForm({title:'إرجاع صنف',msg:l.n+' — المتاح للإرجاع '+avail+(isCredit?'\nفاتورة آجلة: يُخفَّض دين العميل أولًا، والباقي (إن وُجد) يُدفع نقدًا.':''),icon:'↩',ok:'تأكيد الإرجاع',fields:[
     {key:'q',label:'الكمية المرجعة',type:'number',value:1,min:1,max:avail,int:true,err:'الكمية بين 1 و'+avail},
+    {key:'src',label:'مصدر النقد المسترد',options:opts,value:''},
     {key:'reason',label:'سبب الإرجاع',value:'',required:true,err:'سبب الإرجاع مطلوب'}],chips:avail>1?[['إرجاع الكل','q',avail]]:null});
-  if(!rv)return;const q=rv.q,reason=rv.reason;
+  if(!rv)return;const q=rv.q,reason=rv.reason,amount=q*l.p;
+  let debt=0,aref=null;
+  if(isCredit){aref=fs.doc(sp('customerAccounts/'+sale.cid));const a=await aref.get();const bal=a.exists?Number(a.data().balance)||0:0;debt=Math.max(0,Math.min(amount,bal))}
+  debt=Math.round(debt*100)/100;const cash=Math.round((amount-debt)*100)/100;
+  const shiftId=cash>0&&rv.src?rv.src:null;
   const r=fs.collection(sp('returns')).doc().id,b=fs.batch();
-  b.set(fs.doc(sp('returns/'+r)),{saleId:sale.id,pid:l.pid,line:i,q,amount:q*l.p,reason,by:me.displayName,uid,t:F.serverTimestamp()});
+  b.set(fs.doc(sp('returns/'+r)),{saleId:sale.id,pid:l.pid,line:i,q,amount,debtCredit:debt,cashRefund:cash,...(shiftId?{shiftId}:{}),reason,by:me.displayName,uid,t:F.serverTimestamp()});
+  if(debt>0){
+    b.set(fs.doc(sp('ledger/r_'+r)),{cid:sale.cid,type:'return',amount:debt,ref:r,by:me.displayName,uid,t:F.serverTimestamp()});
+    b.update(aref,{balance:F.increment(-debt),lastEntry:'r_'+r});
+  }
+  if(shiftId)b.update(fs.doc(sp('shifts/'+shiftId)),{cashRefunds:F.increment(cash),lastRefund:r});
   b.set(srRef,{saleId:sale.id,pid:l.pid,line:i,q:done+q,lastReturn:r});
   b.set(fs.doc(sp('stockMoves/'+r+'_'+l.pid)),moveDoc(l.pid,l.n,q,'return',r));
-  b.set(fs.doc(sp('audit/'+r)),auditDoc('return',sale.id,{pid:l.pid,q,amount:q*l.p,reason}));
+  b.set(fs.doc(sp('audit/'+r)),auditDoc('return',sale.id,{pid:l.pid,q,amount,reason,debtCredit:debt,cashRefund:cash}));
   b.update(fs.doc(sp('products/'+l.pid)),{qty:F.increment(q),lastReturn:r});
-  await b.commit();toast('تم الإرجاع وعادت الكمية للمخزون ✓');loadRet();
+  try{await b.commit()}catch(e){toast(e&&e.code==='permission-denied'?'رفض النظام الإرجاع (قد يكون الرصيد تغيّر أو المبلغ أكبر من نقد الصندوق). أعد المحاولة':'تعذر الإرجاع، تحقق من الاتصال');loadRet();return}
+  toast(debt>0?'تم الإرجاع وخُفّض دين العميل '+fmt(debt)+(cash>0?' ودُفع '+fmt(cash)+' نقدًا':'')+' ✓':'تم الإرجاع وعادت الكمية للمخزون ✓');loadRet();
 }
 $('rday').onchange=loadRet;
 const REASON_AR={sale:'بيع',return:'إرجاع',initial:'رصيد افتتاحي',restock:'توريد',adjust:'تعديل',damage:'تالف',correction:'تصحيح جرد'};
@@ -873,16 +890,20 @@ $('cadd').onclick=async()=>{
   b.set(fs.doc(sp('customerAccounts/'+id)),{balance:0});
   try{await b.commit();$('cnm').value='';$('cph').value='';toast('تمت إضافة العميل. الآجل معطّل حتى يفعّله المدير');loadCust()}catch(e){fail(e)}
 };
-async function payFor(c,bal){   // دفعة جزئية أو كاملة: وثيقة دفعة + قيد دفتر + خفض الرصيد في دفعة واحدة (غير قابلة للتعديل أو الحذف)
+async function payFor(c,bal){   // دفعة: وثيقة دفعة + قيد دفتر + خفض الرصيد (+ إضافة النقد لوردية الكاشير) في دفعة واحدة
+  if(role==='cashier'&&!activeShift){toast('ابدأ وردية أولًا لتسجيل دفعة نقدية');return}
   const dv=await askForm({title:'تسجيل دفعة',msg:'العميل: '+c.name+' — الدين الحالي '+fmt(bal),icon:'💰',ok:'تسجيل الدفعة',
-    fields:[{key:'amt',label:'مبلغ الدفعة',type:'number',value:'',min:0.01,max:bal,err:'المبلغ أكبر من صفر ولا يتجاوز الدين ('+fmt(bal)+')'}],
+    fields:[{key:'amt',label:'مبلغ الدفعة',type:'number',value:'',min:0.01,max:bal,err:'المبلغ أكبر من صفر ولا يتجاوز الدين ('+fmt(bal)+')'},
+      {key:'method',label:'طريقة الدفع',options:[['cash','نقدًا'],['other','تحويل / غير نقدي']],value:'cash'}],
     chips:[['سداد كامل الدين','amt',bal]]});
-  if(!dv)return;const amt=dv.amt;
+  if(!dv)return;const amt=dv.amt,method=dv.method==='other'?'other':'cash',sid=role==='cashier'?activeShift.id:null;
   const pid=fs.collection(sp('payments')).doc().id,b=fs.batch();
-  b.set(fs.doc(sp('payments/'+pid)),{cid:c.id,amount:amt,by:me.displayName,uid,t:F.serverTimestamp()});
+  b.set(fs.doc(sp('payments/'+pid)),{cid:c.id,amount:amt,by:me.displayName,uid,t:F.serverTimestamp(),method,...(sid?{shiftId:sid}:{})});
   b.set(fs.doc(sp('ledger/p_'+pid)),{cid:c.id,type:'payment',amount:amt,ref:pid,by:me.displayName,uid,t:F.serverTimestamp()});
   b.update(fs.doc(sp('customerAccounts/'+c.id)),{balance:F.increment(-amt),lastEntry:'p_'+pid});
-  await b.commit();toast('سُجّلت الدفعة ✓');loadCust();
+  if(sid&&method==='cash')b.update(fs.doc(sp('shifts/'+sid)),{cashIn:F.increment(amt),lastIn:pid});
+  try{await b.commit()}catch(e){toast(e&&e.code==='permission-denied'?'رفض النظام الدفعة (تأكد أن وردية مفتوحة وأن الرصيد لم يتغير)':'تعذر تسجيل الدفعة، تحقق من الاتصال');if(role==='cashier')await loadActiveShift();return}
+  toast('سُجّلت الدفعة ✓');if(role==='cashier')await loadActiveShift();loadCust();
 }
 async function showLedger(c){
   const q=await fs.collection(sp('ledger')).where('cid','==',c.id).get();
@@ -961,11 +982,12 @@ async function loadActiveShift(){
     if(md.exists)me.activeShiftId=md.data().activeShiftId||null;
     const id=me.activeShiftId;
     if(id){const d=await fs.doc(sp('shifts/'+id)).get();
-      if(d.exists&&d.data().status==='open')activeShift={id,...d.data(),cashSales:Number(d.data().cashSales)||0};
+      if(d.exists&&d.data().status==='open')activeShift={id,...d.data(),cashSales:Number(d.data().cashSales)||0,cashIn:Number(d.data().cashIn)||0,cashRefunds:Number(d.data().cashRefunds)||0};
       else if(d.exists){me.activeShiftId=null}}           // مؤشّر قديم لوردية مغلقة
   }catch(e){activeShift=null;shiftErr=true;toast(e&&e.code==='permission-denied'?'لا تملك صلاحية قراءة الوردية. تأكد من نشر آخر قواعد Firestore':'تعذر تحميل الوردية، تحقق من الاتصال')}
   drawCart();
 }
+const shiftExpected=x=>Number(x.openingCash||0)+Number(x.cashSales||0)+Number(x.cashIn||0)-Number(x.cashRefunds||0);
 function renderShiftPanel(){
   const cashier=role==='cashier';
   $('shiftCashier').classList.toggle('hide',!cashier);
@@ -973,7 +995,8 @@ function renderShiftPanel(){
   $('shiftStart').classList.toggle('hide',!cashier||!!activeShift);
   $('shiftActive').classList.toggle('hide',!cashier||!activeShift);
   if(activeShift){
-    const expected=Number(activeShift.openingCash||0)+Number(activeShift.cashSales||0);
+    const expected=shiftExpected(activeShift);
+    $('shiftCashIn').textContent=fmt(activeShift.cashIn||0);$('shiftCashRefunds').textContent=fmt(activeShift.cashRefunds||0);
     $('shiftOpeningView').textContent=fmt(activeShift.openingCash||0);
     $('shiftCashSales').textContent=fmt(activeShift.cashSales||0);
     $('shiftExpected').textContent=fmt(expected);
@@ -995,10 +1018,11 @@ async function loadShifts(){
       const who=document.createElement('span');who.textContent=(x.by||'كاشير')+' — '+(x.status==='open'?'مفتوحة':'مغلقة');
       const date=document.createElement('small');date.textContent=x.openedAt&&x.openedAt.toDate?x.openedAt.toDate().toLocaleString('ar-YE'):'';
       title.append(who,date);box.appendChild(title);
-      const expected=Number(x.openingCash||0)+Number(x.cashSales||0);
+      const expected=shiftExpected(x);
       const info=document.createElement('p');info.className='hint';
-      info.textContent='الافتتاحي: '+fmt(x.openingCash||0)+' | المبيعات النقدية: '+fmt(x.cashSales||0)+' | المتوقع: '+fmt(x.expectedCash??expected);
+      info.textContent='الافتتاحي: '+fmt(x.openingCash||0)+' | المبيعات النقدية: '+fmt(x.cashSales||0)+' | تحصيل ديون: '+fmt(x.cashIn||0)+' | مرتجعات نقدية: '+fmt(x.cashRefunds||0)+' | المتوقع: '+fmt(x.expectedCash??expected)+(x.forced?' | أُغلقت إداريًا':'');
       box.appendChild(info);
+      if(role==='manager'&&x.status==='open'){const fb=document.createElement('button');fb.className='ghost';fb.textContent='إغلاق إداري للوردية';fb.onclick=()=>forceCloseShift(x).catch(fail);box.appendChild(fb)}
       if(x.status==='closed'){const d=Number(x.actualCash||0)-Number(x.expectedCash??expected);const diff=document.createElement('b');diff.textContent='الفعلي: '+fmt(x.actualCash||0)+' | الفرق: '+fmt(d)+' '+(d>0?'(زيادة)':d<0?'(عجز)':'(متطابق)');diff.className=d===0?'profit':d>0?'':'low';box.appendChild(diff);}
       $('shiftHistory').appendChild(box);
     });
@@ -1028,7 +1052,7 @@ async function closeShift(){
     await fs.runTransaction(async tx=>{       // المتوقع = الافتتاحي + عدّاد النقد المحفوظ في الخادم (لا يحسبه التطبيق)
       const sref=fs.doc(sp('shifts/'+x.id)),s=await tx.get(sref);
       if(!s.exists||s.data().status!=='open')throw {code:'stale'};
-      const sd=s.data(),cs=sd.v===2?(Number(sd.cashSales)||0):legacyCash,expected=Number(sd.openingCash||0)+cs;d=actual-expected;
+      const sd=s.data(),cs=sd.v===2?(Number(sd.cashSales)||0):legacyCash,expected=Number(sd.openingCash||0)+cs+Number(sd.cashIn||0)-Number(sd.cashRefunds||0);d=actual-expected;
       tx.update(sref,{status:'closed',actualCash:actual,expectedCash:expected,closedAt:F.serverTimestamp(),...(sd.v===2?{}:{cashSales:cs})});
       tx.update(fs.doc(sp('members/'+uid)),{activeShiftId:null});
     });
@@ -1036,6 +1060,21 @@ async function closeShift(){
     toast('أُغلقت الوردية. الفرق: '+fmt(d)+(d>0?' زيادة':d<0?' عجز':' دون فرق'));
   }catch(e){await loadActiveShift();renderShiftPanel();await loadShifts();
     toast(e&&e.code==='stale'?'الوردية مغلقة بالفعل. حُدّثت الشاشة':(e&&e.code==='permission-denied'?'رفض النظام إغلاق الوردية (تأكد من نشر آخر قواعد Firestore)':'تعذر إغلاق الوردية، تحقق من الاتصال وأعد المحاولة'))}
+}
+async function forceCloseShift(x){   // المدير يغلق وردية كاشير غائب/متوقف؛ تدقيق إلزامي ويُمسح مؤشر الوردية
+  if(role!=='manager')return;
+  let cs=Number(x.cashSales)||0;
+  if(x.v!==2){const q=await fs.collection(sp('sales')).get();cs=q.docs.reduce((n,z)=>{const v=z.data();return n+(v.shiftId===x.id&&v.pay==='cash'?Number(v.total||0):0)},0)}
+  const expected=Number(x.openingCash||0)+cs+Number(x.cashIn||0)-Number(x.cashRefunds||0);
+  const fv=await askForm({title:'إغلاق إداري للوردية',msg:'وردية '+(x.by||'كاشير')+' — المتوقع '+fmt(expected)+'. سيُسجَّل الإغلاق في سجل التدقيق.',icon:'🔒',danger:true,ok:'إغلاق الوردية',
+    fields:[{key:'actual',label:'النقد الفعلي المعدود',type:'number',value:expected,min:0,err:'أدخل مبلغًا صحيحًا (صفر أو أكثر)'}]});
+  if(!fv)return;
+  const a=newAuditId(),b=fs.batch();
+  b.set(fs.doc(sp('audit/'+a)),auditDoc('shift-force-close',x.uid,{shift:x.id,expected,actual:fv.actual}));
+  b.update(fs.doc(sp('shifts/'+x.id)),{status:'closed',forced:true,closedBy:uid,actualCash:fv.actual,expectedCash:expected,closedAt:F.serverTimestamp(),...(x.v===2?{}:{cashSales:cs})});
+  b.update(fs.doc(sp('members/'+x.uid)),{activeShiftId:null,lastAudit:a});
+  try{await b.commit();toast('أُغلقت الوردية إداريًا وسُجّل ذلك في التدقيق ✓')}catch(e){toast(e&&e.code==='permission-denied'?'رفض النظام الإغلاق (قد تكون الوردية أُغلقت أو تغيّرت أرقامها). حدّث الشاشة':'تعذر الإغلاق، تحقق من الاتصال')}
+  await loadShifts();
 }
 $('shiftStartBtn').onclick=startShift;
 $('shiftCloseBtn').onclick=closeShift;

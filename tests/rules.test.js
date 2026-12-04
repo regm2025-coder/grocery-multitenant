@@ -1231,8 +1231,8 @@ test('MANAGER FORCE-CLOSE guards: audit mandatory and truthful, only the manager
   await assertFails(forceCloseBatch(mgrA(), 'casA1', 'sh_casA1', { f: { actualCash: -1 } }).commit());
   await assertFails(forceCloseBatch(mgrA(), 'casA1', 'sh_casA1', { f: { closedBy: 'casA1' } }).commit());
   await assertFails(forceCloseBatch(mgrA(), 'casA1', 'sh_casA1', { f: { forced: false } }).commit());               // not marked as forced
-  await assertFails(forceCloseBatch(mgrA(), 'casA1', 'sh_casA1', { f: { openingCash: 0 } }).commit());             // rewriting history
-  await assertFails(forceCloseBatch(mgrA(), 'casA1', 'sh_casA1', { f: { cashSales: 0 } }).commit());               // v2: counter not editable
+  await assertFails(forceCloseBatch(mgrA(), 'casA1', 'sh_casA1', { f: { openingCash: 1 } }).commit());             // rewriting history
+  await assertFails(forceCloseBatch(mgrA(), 'casA1', 'sh_casA1', { f: { cashSales: 7 } }).commit());               // v2: counter not editable
   await assertFails(forceCloseBatch(mgrB(), 'casA1', 'sh_casA1').commit());                                         // other shop manager
   await assertFails(forceCloseBatch(cas2(), 'casA1', 'sh_casA1').commit());                                         // a cashier
   await assertFails(forceCloseBatch(cas1(), 'casA1', 'sh_casA1').commit());                                         // the cashier himself cannot mark it forced
