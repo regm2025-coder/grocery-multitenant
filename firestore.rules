@@ -1,7 +1,7 @@
 rules_version = '2';
 
 // ============================================================================
-//  Grocery POS — multi-tenant Firestore rules  (PROPOSED — NOT PUBLISHED)
+// Firestore Security Rules - sales, inventory, shifts, credit (published via CI deploy-rules).
 //  Roles: super admin (admins/{uid}), manager, cashier. Isolation is path-based:
 //  everything a shop owns lives under shops/{shopId}/...
 // ============================================================================
@@ -107,6 +107,17 @@ service cloud.firestore {
         && d.lastAudit != b.get('lastAudit', '')
         && memberAudit(s, m, 'member-update');
     }
+    function managerClearsShiftPointer(s, m) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return b.role == 'cashier' && b.get('activeShiftId', null) is string && d.activeShiftId == null
+        && d.diff(b).affectedKeys().hasOnly(['activeShiftId','lastAudit'])
+        && d.lastAudit != b.get('lastAudit', '')
+        && memberAudit(s, m, 'shift-force-close')
+        && existsAfter(shiftPath(s, b.activeShiftId))
+        && getAfter(shiftPath(s, b.activeShiftId)).data.status == 'closed'
+        && getAfter(shiftPath(s, b.activeShiftId)).data.forced == true;
+    }
     function superAdminEditsMember() {
       let d = request.resource.data;
       return d.diff(resource.data).affectedKeys().hasOnly(['active','displayName','role','mustChangePassword'])
@@ -147,6 +158,52 @@ service cloud.firestore {
         && d.cashSales is number
         && math.abs(d.cashSales - b.cashSales - getAfter(salePath(s, d.lastSale)).data.total) < 0.005;
     }
+    // Cash received from customers paying their debts: only together with the cash payment doc that created it.
+    function shiftCollect(s, id) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return b.get('v', 1) == 2
+        && d.diff(b).affectedKeys().hasOnly(['cashIn','lastIn'])
+        && d.lastIn is string && safeId(d.lastIn) && d.lastIn != b.get('lastIn', '')
+        && !exists(paymentPath(s, d.lastIn)) && existsAfter(paymentPath(s, d.lastIn))
+        && getAfter(paymentPath(s, d.lastIn)).data.shiftId == id
+        && getAfter(paymentPath(s, d.lastIn)).data.uid == request.auth.uid
+        && getAfter(paymentPath(s, d.lastIn)).data.method == 'cash'
+        && d.cashIn is number
+        && math.abs(d.cashIn - b.get('cashIn', 0) - getAfter(paymentPath(s, d.lastIn)).data.amount) < 0.005;
+    }
+    // Cash paid out for a return (manager only): only together with the return doc, and never more than the drawer holds.
+    function shiftRefund(s, id) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return b.get('v', 1) == 2
+        && d.diff(b).affectedKeys().hasOnly(['cashRefunds','lastRefund'])
+        && d.lastRefund is string && safeId(d.lastRefund) && d.lastRefund != b.get('lastRefund', '')
+        && !exists(returnPath(s, d.lastRefund)) && existsAfter(returnPath(s, d.lastRefund))
+        && getAfter(returnPath(s, d.lastRefund)).data.shiftId == id
+        && getAfter(returnPath(s, d.lastRefund)).data.cashRefund > 0
+        && d.cashRefunds is number
+        && math.abs(d.cashRefunds - b.get('cashRefunds', 0) - getAfter(returnPath(s, d.lastRefund)).data.cashRefund) < 0.005
+        && b.openingCash + b.cashSales + b.get('cashIn', 0) - d.cashRefunds >= -0.005;
+    }
+    // Manager closes the shift of an absent / stopped cashier. Audited (kind shift-force-close, written to the
+    // cashier member doc in the same batch, which also clears the pointer).
+    function shiftForceClose(s, id) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let m = getAfter(memberPath(s, b.uid)).data;
+      let au = getAfter(auditPath(s, m.lastAudit)).data;
+      return d.status == 'closed' && d.forced == true && d.closedBy == request.auth.uid
+        && d.diff(b).affectedKeys().hasOnly(b.get('v', 1) == 2
+             ? ['status','actualCash','expectedCash','closedAt','closedBy','forced']
+             : ['status','cashSales','actualCash','expectedCash','closedAt','closedBy','forced'])
+        && d.cashSales is number && d.cashSales >= 0
+        && d.actualCash is number && d.actualCash >= 0
+        && d.expectedCash == b.openingCash + d.cashSales + b.get('cashIn', 0) - b.get('cashRefunds', 0)
+        && d.closedAt == request.time
+        && m.activeShiftId == null
+        && au.kind == 'shift-force-close' && au.target == b.uid && au.detail.shift == id && au.uid == request.auth.uid;
+    }
     function shiftClose(s) {
       let d = request.resource.data;
       let b = resource.data;
@@ -155,7 +212,7 @@ service cloud.firestore {
                                                                 : ['status','cashSales','actualCash','expectedCash','closedAt'])
         && d.cashSales is number && d.cashSales >= 0
         && d.actualCash is number && d.actualCash >= 0
-        && d.expectedCash == b.openingCash + d.cashSales
+        && d.expectedCash == b.openingCash + d.cashSales + b.get('cashIn', 0) - b.get('cashRefunds', 0)
         && d.closedAt == request.time
         && getAfter(memberPath(s, request.auth.uid)).data.activeShiftId == null;
     }
@@ -260,12 +317,23 @@ service cloud.firestore {
               && existsAfter(paymentPath(s, d.ref))
               && getAfter(paymentPath(s, d.ref)).data.cid == d.cid
               && getAfter(paymentPath(s, d.ref)).data.uid == request.auth.uid
-              && getAfter(paymentPath(s, d.ref)).data.amount == d.amount));
+              && getAfter(paymentPath(s, d.ref)).data.amount == d.amount)
+            || (d.type == 'return' && id == 'r_' + d.ref && isManager(s)
+              && existsAfter(returnPath(s, d.ref))
+              && getAfter(returnPath(s, d.ref)).data.uid == request.auth.uid
+              && getAfter(returnPath(s, d.ref)).data.debtCredit == d.amount
+              && get(salePath(s, getAfter(returnPath(s, d.ref)).data.saleId)).data.cid == d.cid));
     }
+    // A cashier collects only inside an open shift; CASH collections move the shift counter in the same batch.
     function validPayment(s, id) {
       let d = request.resource.data;
-      return onlyKeys(['cid','amount','note','by','uid','t'])
-        && hasKeys(['cid','amount','by','uid','t'])
+      let member = get(memberPath(s, request.auth.uid)).data;
+      return onlyKeys(['cid','amount','note','by','uid','t','method','shiftId'])
+        && hasKeys(['cid','amount','by','uid','t','method'])
+        && d.method in ['cash','other']
+        && (member.role == 'manager' ? !('shiftId' in d)
+            : (member.activeShiftId == d.shiftId
+               && (d.method != 'cash' || getAfter(shiftPath(s, d.shiftId)).data.lastIn == id)))
         && safeId(d.cid) && d.amount is number && d.amount > 0 && d.amount < 100000000
         && (!('note' in d) || (d.note is string && d.note.size() <= 200))
         && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
@@ -419,11 +487,27 @@ service cloud.firestore {
         && getAfter(movePath(s, d.lastReturn + '_' + p)).data.delta == ret.q;
     }
 
+    // Return of goods sold on CREDIT first reduces the customer's debt (never below zero; ledger type 'return',
+    // id r_<returnId> => cannot be applied twice); whatever the debt cannot absorb is a cash refund.
+    function returnDebtOk(s, r, sale) {
+      let d = request.resource.data;
+      let bal = get(accountPath(s, sale.cid)).data.balance;
+      return math.abs(d.debtCredit - (d.amount <= bal ? d.amount : bal)) < 0.005
+        && (d.debtCredit == 0
+            || (existsAfter(ledgerPath(s, 'r_' + r))
+                && getAfter(ledgerPath(s, 'r_' + r)).data.amount == d.debtCredit
+                && getAfter(ledgerPath(s, 'r_' + r)).data.cid == sale.cid));
+    }
     function validReturn(s, r) {
       let d = request.resource.data;
       let sale = get(salePath(s, d.saleId)).data;
-      return onlyKeys(['saleId','pid','line','q','amount','reason','by','uid','t'])
-        && hasKeys(['saleId','pid','line','q','amount','reason','by','uid','t'])
+      return onlyKeys(['saleId','pid','line','q','amount','reason','by','uid','t','debtCredit','cashRefund','shiftId'])
+        && hasKeys(['saleId','pid','line','q','amount','reason','by','uid','t','debtCredit','cashRefund'])
+        && d.debtCredit is number && d.cashRefund is number && d.debtCredit >= 0 && d.cashRefund >= 0
+        && math.abs(d.debtCredit + d.cashRefund - d.amount) < 0.005
+        && (sale.get('pay', 'cash') == 'credit' ? returnDebtOk(s, r, sale) : d.debtCredit == 0)
+        && (!('shiftId' in d) || (safeId(d.shiftId) && d.cashRefund > 0
+                                  && getAfter(shiftPath(s, d.shiftId)).data.lastRefund == r))
         && safeId(d.saleId) && safeId(d.pid) && d.line is int && d.line >= 0 && d.line < 500
         && d.q is int && d.q > 0 && validText(d.reason, 200)
         && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
@@ -481,7 +565,7 @@ service cloud.firestore {
       let d = request.resource.data;
       return onlyKeys(['kind','target','detail','by','uid','t'])
         && hasKeys(['kind','target','detail','by','uid','t'])
-        && d.kind in ['product-create','product-edit','product-delete','stock-adjust','return','member-create','member-update','perm-change']
+        && d.kind in ['product-create','product-edit','product-delete','stock-adjust','return','member-create','member-update','perm-change','shift-force-close']
         && d.target is string && d.target.size() > 0
         && d.detail is map && d.detail.size() <= 20
         && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s);
@@ -548,6 +632,7 @@ service cloud.firestore {
                           && existsAfter(permPath(s, m)));
         allow update: if (isSuperAdmin() && superAdminEditsMember())
                       || (isManager(s)   && managerEditsCashier(s, m))
+                      || (isManager(s)   && managerClearsShiftPointer(s, m))
                       || selfClearsMustChange(m)
                       || selfShiftPointer(s, m);
         allow delete: if false;   // deactivate instead (active=false)
@@ -620,10 +705,11 @@ service cloud.firestore {
         // (1) cash accrual: ONLY together with the cash sale that created it, delta == that sale's verified total
         // (2) close: expected cash is derived from the SERVER-kept counter, never from a client-supplied total
         //     (shifts opened before v2 have no counter: they keep the old close rule and can no longer be created)
-        allow update: if isActiveMember(s) && !isManager(s) && resource.data.uid == request.auth.uid
-          && resource.data.status == 'open'
-          && get(memberPath(s, request.auth.uid)).data.activeShiftId == id
-          && (shiftAccrue(s, id) || shiftClose(s));
+        allow update: if isActiveMember(s) && resource.data.status == 'open'
+          && ((!isManager(s) && resource.data.uid == request.auth.uid
+                && get(memberPath(s, request.auth.uid)).data.activeShiftId == id
+                && (shiftAccrue(s, id) || shiftCollect(s, id) || shiftClose(s)))
+              || (isManager(s) && (shiftRefund(s, id) || shiftForceClose(s, id))));
         allow delete: if false;
       }
       // ---------- sales (immutable; total verified; cashier sees only their own) ----------
