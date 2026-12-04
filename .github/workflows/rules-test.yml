@@ -43,3 +43,53 @@ jobs:
         with: { path: site }
       - id: d
         uses: actions/deploy-pages@v4
+
+  # Publishes ONLY firestore.rules to the Firebase project, after ALL tests passed, only for this branch.
+  # Needs (set by the repo admin, never pasted in chat): secret FIREBASE_SERVICE_ACCOUNT_JSON (least privilege:
+  # Firebase Rules Admin) and optionally variable FIREBASE_PROJECT_ID (default grocery-multitenant).
+  # It deploys no data, no indexes, no hosting, and verifies the live ruleset equals this commit's file.
+  deploy-rules:
+    needs: rules
+    continue-on-error: true   # a missing secret must not turn the TEST result red
+    if: github.event_name == 'push' && github.ref == 'refs/heads/feature/sales-inventory'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions: { contents: read }
+    env:
+      PROJECT: ${{ vars.FIREBASE_PROJECT_ID || 'grocery-multitenant' }}
+      SA_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require the service-account secret (clear message, no cryptic failure)
+        run: |
+          if [ -z "$SA_JSON" ]; then echo "::error::Secret FIREBASE_SERVICE_ACCOUNT_JSON is not set (Settings > Secrets and variables > Actions, or in Environment 'production'). Nothing was deployed."; exit 1; fi
+      - name: Write credentials to a private temp file
+        run: |
+          umask 077
+          printf '%s' "$SA_JSON" > "$RUNNER_TEMP/sa.json"
+          python3 -c "import json,os;d=json.load(open(os.environ['RUNNER_TEMP']+'/sa.json'));assert d.get('type')=='service_account';print('service account:',d['client_email'],'project:',d.get('project_id'))"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/sa.json" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Deploy Firestore rules only
+        run: npx -y firebase-tools@13 deploy --only firestore:rules --project "$PROJECT" --non-interactive
+      - name: Verify the LIVE ruleset equals firestore.rules of this commit
+        run: |
+          gcloud auth activate-service-account --key-file="$GOOGLE_APPLICATION_CREDENTIALS" --quiet
+          TOKEN=$(gcloud auth print-access-token)
+          REL=$(curl -sf -H "Authorization: Bearer $TOKEN" "https://firebaserules.googleapis.com/v1/projects/$PROJECT/releases/cloud.firestore")
+          NAME=$(python3 -c "import json,sys;print(json.loads(sys.argv[1])['rulesetName'])" "$REL")
+          UPD=$(python3 -c "import json,sys;print(json.loads(sys.argv[1]).get('updateTime'))" "$REL")
+          curl -sf -H "Authorization: Bearer $TOKEN" "https://firebaserules.googleapis.com/v1/$NAME" > "$RUNNER_TEMP/live.json"
+          python3 - <<'PY'
+          import json,os,sys
+          live=json.load(open(os.environ['RUNNER_TEMP']+'/live.json'))['source']['files'][0]['content']
+          local=open('firestore.rules',encoding='utf8').read()
+          n=lambda s:s.replace('\r\n','\n').strip()
+          if n(live)!=n(local): print('::error::live ruleset differs from firestore.rules'); sys.exit(1)
+          print('VERIFIED: live Firestore ruleset is identical to firestore.rules of commit',os.environ.get('GITHUB_SHA','')[:7])
+          PY
+          echo "release: $NAME updated: $UPD"
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/sa.json"
