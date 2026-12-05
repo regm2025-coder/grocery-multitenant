@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { initializeTestEnvironment, assertSucceeds, assertFails } from '@firebase/rules-unit-testing';
 import {
   doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection, query, where,
-  writeBatch, increment, serverTimestamp, Timestamp,
+  writeBatch, increment, serverTimestamp, Timestamp, orderBy, limit, startAfter,
 } from 'firebase/firestore';
 
 const RULES = fs.readFileSync(new URL('../firestore.rules', import.meta.url), 'utf8');
@@ -1246,6 +1246,84 @@ test('MANAGER FORCE-CLOSE of a LEGACY shift (no counters): allowed, with the man
   await assertSucceeds(forceCloseBatch(mgrA(), 'casLeg', 'sh_casLeg', { expected: 107, f: { cashSales: 7, actualCash: 107 } }).commit());
   const s = await shiftOf('sh_casLeg'); eq(s.status, 'closed'); eq(s.forced, true); eq(s.cashSales, 7);
   eq(await memberShift('casLeg'), null);
+});
+
+
+// ============================ I. P1: paged / date-filtered queries and the restore write shapes ============================
+const Q = (db, path, ...c) => getDocs(query(collection(db, path), ...c));
+const D1 = Timestamp.fromMillis(Date.now() - 86400e3), D2 = Timestamp.fromMillis(Date.now() + 86400e3);
+async function seedPaging() {
+  await env.withSecurityRulesDisabled(async (c) => {
+    const db = c.firestore(); const T = (n) => Timestamp.fromMillis(Date.now() - n * 1000);
+    for (let i = 0; i < 4; i++) {
+      await setDoc(D(db, `shops/shopa/shifts/pg${i}`), { uid: i % 2 ? 'casA2' : 'casA1', by: 'X', openingCash: 1, cashSales: 0, status: 'closed', openedAt: T(i), v: 2 });
+      await setDoc(D(db, `shops/shopa/sales/pg${i}`), { items: [{ pid: 'p1', n: 'x', q: 1, p: 1 }], total: 1, pay: 'cash', by: 'X', uid: i % 2 ? 'casA2' : 'casA1', t: T(i), shiftId: 'old' });
+      await setDoc(D(db, `shops/shopa/ledger/pg${i}`), { cid: 'k1', type: 'credit', amount: 1, ref: 'x', by: 'X', uid: 'casA1', t: T(i) });
+    }
+  });
+}
+test('PAGED QUERIES (P1): manager pages shifts/sales/ledger with date range + cursor; results stay inside the shop', async () => {
+  await seedPaging(); const m = mgrA();
+  const a = await assertSucceeds(Q(m, 'shops/shopa/shifts', where('openedAt', '>=', D1), where('openedAt', '<', D2), orderBy('openedAt', 'desc'), limit(3)));
+  eq(a.docs.length, 3, 'page 1');
+  const b = await assertSucceeds(Q(m, 'shops/shopa/shifts', where('openedAt', '>=', D1), where('openedAt', '<', D2), orderBy('openedAt', 'desc'), startAfter(a.docs[2]), limit(3)));
+  eq(b.docs.length >= 1 && b.docs[0].id !== a.docs[2].id, true, 'cursor moves on');
+  await assertSucceeds(Q(m, 'shops/shopa/ledger', where('cid', '==', 'k1'), where('t', '>=', D1), where('t', '<', D2), orderBy('t', 'desc'), limit(21)));
+  await assertSucceeds(Q(m, 'shops/shopa/sales', where('t', '>=', D1), where('t', '<', D2), orderBy('t', 'desc'), limit(21)));
+  await assertSucceeds(Q(m, 'shops/shopa/sales', where('shiftId', '==', 'old')));                    // legacy-shift total: per shift, not all sales
+  await assertFails(Q(m, 'shops/shopb/shifts', orderBy('openedAt', 'desc'), limit(3)));                // other shop
+  await assertFails(Q(mgrB(), 'shops/shopa/shifts', orderBy('openedAt', 'desc'), limit(3)));
+});
+test('PAGED QUERIES (P1): a cashier can page ONLY his own shifts/sales (uid filter required); ledger needs the permission', async () => {
+  await seedPaging(); const c = cas1();
+  const s = await assertSucceeds(Q(c, 'shops/shopa/shifts', where('uid', '==', 'casA1'), where('openedAt', '>=', D1), where('openedAt', '<', D2), orderBy('openedAt', 'desc'), limit(21)));
+  eq(s.docs.every((d) => d.data().uid === 'casA1'), true, 'only own shifts');
+  await assertFails(Q(c, 'shops/shopa/shifts', orderBy('openedAt', 'desc'), limit(21)));                // all shifts: refused
+  await assertFails(Q(c, 'shops/shopa/shifts', where('uid', '==', 'casA2'), orderBy('openedAt', 'desc'), limit(21)));   // someone else's
+  await assertSucceeds(Q(c, 'shops/shopa/sales', where('uid', '==', 'casA1'), where('t', '>=', D1), where('t', '<', D2), orderBy('t', 'desc'), limit(21)));
+  await assertSucceeds(Q(c, 'shops/shopa/sales', where('shiftId', '==', 'old'), where('uid', '==', 'casA1')));   // legacy close: own sales of that shift
+  await assertFails(Q(c, 'shops/shopa/sales', where('t', '>=', D1), orderBy('t', 'desc'), limit(21)));  // all sales: refused
+  await assertFails(Q(c, 'shops/shopa/sales', where('shiftId', '==', 'old')));
+  await assertFails(Q(c, 'shops/shopa/ledger', where('cid', '==', 'k1'), orderBy('t', 'desc'), limit(21)));   // no customersView
+  await casWith({ customersView: true });
+  await assertSucceeds(Q(cas1(), 'shops/shopa/ledger', where('cid', '==', 'k1'), orderBy('t', 'desc'), limit(21)));
+  await assertFails(Q(cas1(), 'shops/shopb/ledger', where('cid', '==', 'k1'), orderBy('t', 'desc'), limit(21)));
+});
+const RP = (db, id, o = {}) => {   // exactly what the app's restore writes for one product
+  const b = writeBatch(db), a = o.aid ?? `ra_${id}`, q = o.qty ?? 3;
+  b.set(D(db, `shops/shopa/audit/${a}`), { kind: 'product-create', target: id, detail: { name: 'X', restored: true }, by: 'MGRA', uid: o.uid ?? 'mgrA', t: serverTimestamp() });
+  b.set(D(db, `shops/shopa/products/${id}`), { name: o.name ?? 'مستعاد', code: '9', price: o.price ?? 7, qty: q, active: true, updatedAt: serverTimestamp(), lastAudit: a });
+  b.set(D(db, `shops/shopa/costHistory/${a}_${id}`), { pid: id, cost: 4, lastAudit: a, by: 'MGRA', uid: o.uid ?? 'mgrA', t: serverTimestamp() });
+  if (q > 0) b.set(D(db, `shops/shopa/stockMoves/${a}_${id}`), { pid: id, name: 'X', delta: o.delta ?? q, reason: 'initial', ref: a, by: 'MGRA', uid: o.uid ?? 'mgrA', t: serverTimestamp() });
+  return b;
+};
+test('RESTORE (P1): a restored product is created with its original id + audit + cost + initial stock move; replay and overwrite are refused', async () => {
+  await assertSucceeds(RP(mgrA(), 'pRest').commit());
+  eq(await qtyOf('pRest'), 3, 'restored qty');
+  await assertFails(RP(mgrA(), 'pRest', { aid: 'again' }).commit());                              // same id again: no overwrite, no duplicate
+  await assertFails(RP(mgrA(), 'p1', { aid: 'ov', qty: 99 }).commit());                           // existing product p1 cannot be replaced through a restore-shaped write
+  eq(await qtyOf('p1'), 5, 'existing stock untouched');
+  await assertFails(RP(mgrA(), 'pBadQty', { qty: -1 }).commit());
+  await assertFails(RP(mgrA(), 'pBadMove', { delta: 100 }).commit());                             // movement must equal the restored quantity
+  await assertFails(RP(mgrA(), 'pForged', { uid: 'casA1' }).commit());                            // audit written in another user's name
+  await assertFails(RP(cas1(), 'pCas').commit());                                                 // cashiers cannot restore
+  await assertFails(RP(cas2(), 'pCas2').commit());
+  await assertFails(RP(mgrB(), 'pOther').commit());                                               // other shop's manager
+  eq(await exists('shops/shopa/products/pCas'), false);
+});
+const RC1 = (db, id, o = {}) => {
+  const b = writeBatch(db);
+  b.set(D(db, `shops/shopa/customers/${id}`), { name: 'عميل مستعاد', phone: '700', creditEnabled: o.credit ?? false, closed: false, updatedAt: serverTimestamp(), createdAt: serverTimestamp() });
+  b.set(D(db, `shops/shopa/customerAccounts/${id}`), { balance: o.balance ?? 0 });
+  return b;
+};
+test('RESTORE (P1): a restored customer starts with balance 0; a restored debt (non-zero balance) or overwrite of an existing customer is refused', async () => {
+  await assertSucceeds(RC1(mgrA(), 'kRest').commit());
+  eq(await balOf('kRest'), 0, 'balance 0');
+  await assertFails(RC1(mgrA(), 'kRest2', { balance: 50 }).commit());                             // cannot create a debt out of thin air
+  await assertFails(RC1(mgrA(), 'k1').commit());                                                   // existing customer k1 (balance 50) cannot be overwritten
+  eq(await balOf('k1'), 50, 'existing debt untouched');
+  await assertFails(RC1(mgrB(), 'kOther').commit());
 });
 test('migration is CLOSED by default: nobody can write historical data', async () => {
   await assertFails(setDoc(D(root(), 'shops/shopa/sales/L1'), legacySale()));

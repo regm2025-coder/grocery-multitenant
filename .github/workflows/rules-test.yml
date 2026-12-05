@@ -47,7 +47,7 @@ jobs:
   # Publishes ONLY firestore.rules to the Firebase project, after ALL tests passed, only for this branch.
   # Needs (set by the repo admin, never pasted in chat): secret FIREBASE_SERVICE_ACCOUNT_JSON (least privilege:
   # Firebase Rules Admin) and optionally variable FIREBASE_PROJECT_ID (default grocery-multitenant).
-  # It deploys no data, no indexes, no hosting, and verifies the live ruleset equals this commit's file.
+  # It deploys no data and no hosting (indexes: best effort, only when firestore.indexes.json changed), and verifies the live ruleset equals this commit's file.
   deploy-rules:
     needs: rules
     continue-on-error: true   # a missing secret must not turn the TEST result red
@@ -60,6 +60,7 @@ jobs:
       SA_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
     steps:
       - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
       - name: Require the service-account secret (clear message, no cryptic failure)
         run: |
           if [ -z "$SA_JSON" ]; then echo "::error::Secret FIREBASE_SERVICE_ACCOUNT_JSON is not set (Settings > Secrets and variables > Actions, or in Environment 'production'). Nothing was deployed."; exit 1; fi
@@ -71,8 +72,24 @@ jobs:
           echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/sa.json" >> "$GITHUB_ENV"
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
-      - name: Deploy Firestore rules only
+      - name: Did firestore.rules / firestore.indexes.json change in this push?
+        id: chg
+        env: { BEFORE: "${{ github.event.before }}" }
+        run: |
+          rc=true; ic=true
+          if [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git diff --quiet "$BEFORE" "$GITHUB_SHA" -- firestore.rules && rc=false
+            git diff --quiet "$BEFORE" "$GITHUB_SHA" -- firestore.indexes.json && ic=false
+          fi
+          echo "rules=$rc" >> "$GITHUB_OUTPUT"; echo "indexes=$ic" >> "$GITHUB_OUTPUT"
+          echo "rules changed: $rc | indexes changed: $ic"
+      - name: Deploy Firestore rules only (skipped when the rules file did not change)
+        if: steps.chg.outputs.rules == 'true'
         run: npx -y firebase-tools@13 deploy --only firestore:rules --project "$PROJECT" --non-interactive
+      - name: Deploy Firestore indexes (best effort, only when changed; never deletes indexes)
+        if: steps.chg.outputs.indexes == 'true'
+        continue-on-error: true
+        run: npx -y firebase-tools@13 deploy --only firestore:indexes --project "$PROJECT" --non-interactive
       - name: Verify the LIVE ruleset equals firestore.rules of this commit
         run: |
           gcloud auth activate-service-account --key-file="$GOOGLE_APPLICATION_CREDENTIALS" --quiet
