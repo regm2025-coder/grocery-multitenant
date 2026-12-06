@@ -123,6 +123,10 @@ tfoot td{font-weight:800}
 .hide{display:none!important}
 .offl{background:#fff4d6;color:#5c4300;border:1px solid var(--hi);border-radius:12px;padding:8px 12px;margin-bottom:10px;font-size:14px;font-weight:700}
 .more{width:100%;margin:6px 0 2px}
+.hact{display:flex;gap:6px;align-items:center;flex:none}
+.chip{border:1px solid var(--line);background:var(--card);color:var(--mute);border-radius:999px;padding:0 12px;min-height:38px;font:inherit;font-size:13px;font-weight:700;cursor:pointer;white-space:nowrap;max-width:62vw;overflow:hidden;text-overflow:ellipsis}
+.chip.ok{color:var(--good)}.chip.warn{color:#7a5200;border-color:var(--hi);background:#fff4d6}.chip.bad{color:var(--danger);border-color:var(--danger)}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:6px 0;border-bottom:1px dashed var(--line);font-size:14px}.kv b{font-weight:800}
 .mt{margin-top:12px}
 
 .hint{color:var(--mute);font-size:13px;margin:4px 0}
@@ -144,9 +148,10 @@ tfoot td{font-weight:800}
 <div class="wrap">
 <header>
   <h1 id="ttl">كاشير البقالة <small id="st" style="font-size:13px;font-weight:500;color:var(--mute)"></small></h1>
-  <button class="ghost hide" id="out">خروج</button>
+  <div class="hact"><button class="chip hide" id="sync" aria-live="polite" aria-controls="syncp" aria-expanded="false"></button><button class="ghost hide" id="out">خروج</button></div>
 </header>
 <div id="offl" class="offl hide" role="status"></div>
+<section id="syncp" class="panel hide" style="margin-bottom:10px" aria-label="حالة المزامنة"></section>
 <nav class="tabs hide" id="tabsbar" aria-label="التنقل"></nav>
 
 <section id="gate" class="panel" style="max-width:420px;margin:20px auto">
@@ -354,6 +359,12 @@ const EMBEDDED_CONFIG = null;
 const $=id=>document.getElementById(id);
 function load(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}catch(e){return d}}
 function save(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}
+/* حفظ العمليات المعلقة (مال): يرجع true فقط إذا حُفظت فعلًا. عند امتلاء التخزين نفرّغ النسخ القابلة لإعادة البناء (cache_*) ثم نعيد المحاولة؛ الطوابير نفسها لا تُمس أبدًا */
+function saveCritical(k,v){
+  const s=JSON.stringify(v);
+  try{localStorage.setItem(k,s);return true}
+  catch(e){try{Object.keys(localStorage).filter(x=>x.indexOf('cache_')===0).forEach(x=>localStorage.removeItem(x));localStorage.setItem(k,s);return true}catch(e2){return false}}
+}
 const SHOP_RE=/^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$/, USER_RE=/^[a-z0-9][a-z0-9._-]{1,30}$/, RESERVED=['admin','platform','root','system','test','null'];
 const authEmail=(u,s)=>u+'@'+s+'.pos.invalid';
 let CFG=null,auth=null,fs=null,F=null,uid='',shop='',role='',me=null,prods=[],costs={},cart={},tabNo='',unsubs=[],busy=false,activeShift=null;
@@ -366,7 +377,8 @@ const sp=p=>'shops/'+shop+'/'+p;
 const isMgr=()=>role==='manager', isRoot=()=>role==='root';
 
 /* ---------- المخزون: الكمية عدّاد في وثيقة الصنف (qty) ---------- */
-const stockOf=p=>p.qty|0;
+let PQ={};const stockOf=p=>(p.qty|0)-(PQ[p.id]||0);
+function calcPQ(){PQ={};if(uid)pend().forEach(r=>(r.items||[]).forEach(l=>{PQ[l.pid]=(PQ[l.pid]||0)+(l.q|0)}))}
 // الفواتير الجديدة: items مصفوفة. الفواتير المرحَّلة قديمًا قد تكون خريطة {pid:{...}} فنوحّدها
 const linesOf=x=>Array.isArray(x.items)?x.items:Object.entries(x.items||{}).map(([pid,i])=>({pid,...i}));
 
@@ -412,6 +424,7 @@ function drawProds(){
   if(!prods.length)$('prods').innerHTML='<div class="empty">'+(isMgr()?'أضف أصنافك من تبويب «المخزون»':'ما فيه أصناف بعد')+'</div>';
 }
 function drawCart(){
+  if(uid&&role!=='root')save('cart_'+shop+'_'+uid,cart);   // السلة تبقى بعد إعادة التحميل/انقطاع الاتصال
   const box=$('cart');box.innerHTML='';let sum=0;
   const ids=Object.keys(cart).filter(id=>prods.some(p=>p.id===id));
   if(!ids.length)box.innerHTML='<div class="empty">اضغط على المنتجات لتبدأ الفاتورة</div>';
@@ -475,11 +488,23 @@ const cacheLoad=n=>load(cacheKey(n),null);
 let prodsLive=false,custsLive=false,permsLive=false,usingCache=false;
 const isNetErr=e=>!!e&&(NET_ERR.includes(e.code)||e.code==='unavailable'||(typeof navigator!=='undefined'&&navigator.onLine===false)||/offline/i.test(e.message||''));
 function netBanner(){
-  const b=$('offl');if(!b)return;const off=typeof navigator!=='undefined'&&navigator.onLine===false;
+  const b=$('offl');if(!b)return;const off=isOff();
   const n=(uid?pend().length+pendPay().length:0);
   b.classList.toggle('hide',!(uid&&(off||usingCache)));
-  b.textContent='غير متصل بالإنترنت — تعمل بالبيانات المحفوظة'+(n?('، وبانتظار الإرسال: '+n+' عملية (لن تضيع ولن تتكرر)'):'، وأي عملية تُحفظ وتُرسل تلقائيًا عند عودة الاتصال');
+  b.textContent=(off?'غير متصل بالإنترنت':'الاتصال ضعيف')+' — تعمل بالبيانات المحفوظة على الجهاز'+(n?('، وبانتظار الإرسال: '+n+' عملية (لن تضيع ولن تتكرر)'):'، وأي عملية تُحفظ وتُرسل تلقائيًا عند عودة الاتصال');
+  drawSync();
 }
+/* تحميل فوري من التخزين المحلي (قبل أي شبكة)، ثم تستبدله بيانات الخادم الحيّة عند وصولها */
+function hydrate(){
+  if(!uid||role==='root')return;
+  const g=n=>{const c=cacheLoad(n);return c&&c.v!=null?c.v:null};
+  const pr=g('prods');if(Array.isArray(pr)&&!prodsLive)prods=pr;
+  if(role==='cashier'){const pm=g('perms');if(pm&&typeof pm==='object'&&!permsLive)perms=pm;const sh=g('shift');if(sh&&sh.id&&!activeShift){activeShift={...sh,fromCache:true};me.activeShiftId=sh.id}}
+  const cu=g('custs');if(Array.isArray(cu)&&!custsLive)custs=cu;
+  const ac=g('accts');if(ac&&typeof ac==='object')accts=ac;
+}
+/* عند الخروج الصريح: نمسح نسخ البيانات والملف الشخصي لهذا المستخدم من الجهاز. الطوابير (pend_/pendpay_/failpay_) لا تُمسح أبدًا كي لا تضيع عملية غير مرسلة */
+function purgeLocal(u,s){try{Object.keys(localStorage).filter(k=>k==='prof_'+u||k==='lastsync_'+s+'_'+u||(k.indexOf('cache_')===0&&k.endsWith('_'+s+'_'+u))).forEach(k=>localStorage.removeItem(k))}catch(e){}}
 function useCacheNow(){
   if(!uid||role==='root')return;
   if(!prodsLive){const c=cacheLoad('prods');if(c&&Array.isArray(c.v)){prods=c.v;usingCache=true;refresh()}}
@@ -491,7 +516,7 @@ function useCacheSoon(){if(typeof navigator!=='undefined'&&navigator.onLine===fa
 const liteProd=p=>({id:p.id,name:p.name,code:p.code||'',price:p.price,qty:p.qty,active:p.active!==false,updatedAt:ms(p.updatedAt)});
 const liteCust=c=>({id:c.id,name:c.name,phone:c.phone||'',creditEnabled:!!c.creditEnabled,closed:!!c.closed});
 const pendKey=()=>'pend_'+shop+'_'+uid;
-const pend=()=>load(pendKey(),[]);const setPend=a=>save(pendKey(),a);
+const pend=()=>load(pendKey(),[]);const setPend=a=>saveCritical(pendKey(),a);
 const withTimeout=(p,t)=>Promise.race([p,new Promise((_,r)=>setTimeout(()=>r({code:'timeout'}),t))]);
 const sumLines=ls=>{let t=0;ls.forEach(l=>{t+=l.p*l.q});return t};      // نفس ترتيب الجمع في القواعد
 const NET_ERR=['timeout','unavailable','deadline-exceeded','aborted','internal','resource-exhausted','cancelled'];
@@ -531,9 +556,60 @@ async function settle(rec){
   }
 }
 let flushing=false;
-function drawPend(){const n=uid?pend().length:0;$('pend').classList.toggle('hide',!n);$('pendt').textContent=n?('بانتظار التأكيد: '+n+' فاتورة'):'';drawPfail()}
-const flushAll=async()=>{await flush();await flushPay()};
-async function flush(){
+function drawPend(){calcPQ();const n=uid?pend().length:0;$('pend').classList.toggle('hide',!n);$('pendt').textContent=n?('بانتظار الإرسال: '+n+' فاتورة (محفوظة على الجهاز)'):'';drawPfail();drawSync()}
+/* ---------- المزامنة الذكية: تُجدول فقط عند وجود عمليات معلقة، تتوقف في الخلفية ودون اتصال، وتتباعد المحاولات تدريجيًا (4ث → 8 → 16 … حتى 5 دقائق مع عشوائية) ---------- */
+const SY={running:false,fails:0,timer:null,next:0,last:0,tick:null};
+const lastKey=()=>'lastsync_'+shop+'_'+uid;
+const pendCount=()=>uid?pend().length+pendPay().length:0;
+const isOff=()=>typeof navigator!=='undefined'&&navigator.onLine===false;
+const syncBackoff=n=>Math.min(300000,4000*Math.pow(2,n))*(0.8+Math.random()*0.4);
+const needsShift=()=>role==='cashier'&&!activeShift&&pend().length>0&&pendPay().length===0;   // لا فائدة من إعادة المحاولة قبل أن يبدأ الكاشير وردية
+function planSync(){
+  clearTimeout(SY.timer);SY.timer=null;SY.next=0;
+  if(uid&&role!=='root'&&pendCount()&&!isOff()&&!document.hidden&&!needsShift()){const d=SY.fails?syncBackoff(SY.fails-1):0;SY.next=Date.now()+d;SY.timer=setTimeout(()=>runSync(),d)}
+  drawSync();
+}
+async function runSync(manual){
+  if(SY.running||!uid||role==='root')return;
+  if(!pendCount()){SY.fails=0;planSync();return}
+  if(isOff()){if(manual)toast('لا يوجد اتصال. العمليات محفوظة وستُرسل تلقائيًا');drawSync();return}
+  SY.running=true;clearTimeout(SY.timer);drawSync();
+  const quiet=!manual&&SY.fails>0;
+  try{await flush(quiet);await flushPay(quiet)}catch(e){}
+  SY.running=false;
+  if(!pendCount()){SY.fails=0;SY.last=Date.now();save(lastKey(),SY.last)}else SY.fails=Math.min(SY.fails+1,10);
+  planSync();
+}
+const flushAll=()=>{SY.fails=0;return runSync()};
+function drawSync(){
+  const c=$('sync');if(!c)return;
+  if(!uid||role==='root'){c.classList.add('hide');$('syncp').classList.add('hide');return}
+  c.classList.remove('hide');
+  const n=pendCount(),f=failPay().length;let t,k;
+  if(SY.running){t='⟳ جارٍ المزامنة'+(n?' ('+n+')':'');k='warn'}
+  else if(f){t='⚠ '+f+' مرفوضة'+(n?' · '+n+' معلّقة':'');k='bad'}
+  else if(isOff()){t='◌ غير متصل'+(n?' · '+n+' معلّقة':'');k='warn'}
+  else if(n){t='⏳ '+n+' بانتظار الإرسال';k='warn'}
+  else if(!prodsLive){t='⟳ تحديث البيانات';k='warn'}
+  else{t='✓ متزامن';k='ok'}
+  c.textContent=t;c.className='chip '+k;
+  if(!$('syncp').classList.contains('hide'))drawSyncPanel();
+}
+function drawSyncPanel(){
+  const b=$('syncp');b.textContent='';
+  const kv=(a,v)=>{const d=document.createElement('div');d.className='kv';const s=document.createElement('span');s.textContent=a;const x=document.createElement('b');x.textContent=v;d.append(s,x);b.appendChild(d)};
+  const ps=pend(),pp=pendPay();
+  kv('الاتصال',isOff()?'غير متصل':'متصل');
+  kv('فواتير معلّقة',ps.length+(ps.length?' (المجموع '+fmt(ps.reduce((n,x)=>n+Number(x.total||0),0))+')':''));
+  kv('دفعات معلّقة',pp.length+(pp.length?' (المجموع '+fmt(pp.reduce((n,x)=>n+Number(x.amount||0),0))+')':''));
+  kv('عمليات مرفوضة تحتاج مراجعة',String(failPay().length));
+  kv('آخر مزامنة ناجحة',SY.last?new Date(SY.last).toLocaleString('ar'):'—');
+  kv('المحاولة التالية',SY.running?'جارية الآن':needsShift()?'ابدأ وردية لإرسال الفواتير':!pendCount()?'لا توجد عمليات':isOff()?'عند عودة الاتصال':document.hidden?'عند العودة للتطبيق':SY.next?('بعد '+Math.max(0,Math.ceil((SY.next-Date.now())/1000))+' ثانية'+(SY.fails?' (محاولة '+(SY.fails+1)+')':'')):'—');
+  const g=document.createElement('button');g.className='btn mt';g.style.fontSize='16px';g.textContent='مزامنة الآن';g.disabled=SY.running||!pendCount();g.onclick=()=>{SY.fails=0;runSync(true)};b.appendChild(g);
+  const n=document.createElement('p');n.className='hint';n.textContent='العمليات تُحفظ على هذا الجهاز فور تأكيدها، ولا تُحذف حتى يؤكدها الخادم. معرّف كل عملية ثابت فلا تتكرر.';b.appendChild(n);
+}
+$('sync').onclick=()=>{const p=$('syncp'),open=p.classList.toggle('hide')===false;$('sync').setAttribute('aria-expanded',open);clearInterval(SY.tick);if(open){drawSyncPanel();SY.tick=setInterval(()=>{if($('syncp').classList.contains('hide'))clearInterval(SY.tick);else drawSyncPanel()},1000)}};
+async function flush(quiet){
   if(flushing||!uid||role==='root'||(role==='cashier'&&!activeShift))return;flushing=true;let ok=0,denied=0,wait=0;
   try{
     for(const rec of pend().slice()){
@@ -544,11 +620,12 @@ async function flush(){
     }
   }finally{flushing=false;busy=false;drawPend();drawCart();drawProds()}
   if(denied)toast('تغيّر المخزون أو السعر من جهاز آخر. راجع الفاتورة وأعد المحاولة');
-  else if(wait)toast('لا يوجد اتصال مؤكد. الفاتورة محفوظة وستُرسل تلقائيًا بلا خصم مزدوج');
-  else if(ok)toast('تم تسجيل البيع ✓');
+  else if(wait){if(!quiet)toast('لا يوجد اتصال مؤكد. الفاتورة محفوظة وستُرسل تلقائيًا بلا خصم مزدوج')}
+  else if(ok&&!quiet)toast('تم تسجيل البيع ✓');
 }
-window.addEventListener('online',()=>{netBanner();flushAll()});window.addEventListener('offline',()=>netBanner());
-$('pendb').onclick=()=>flushAll();
+window.addEventListener('online',()=>{netBanner();SY.fails=0;runSync()});window.addEventListener('offline',()=>{netBanner();clearTimeout(SY.timer);drawSync()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)clearTimeout(SY.timer);else{netBanner();SY.fails=0;if(pendCount())runSync();else drawSync()}});
+$('pendb').onclick=()=>{SY.fails=0;runSync(true)};
 $('pay').onclick=async()=>{
   if(busy)return;
   if(role==='cashier'&&!activeShift){toast('ابدأ الوردية أولًا قبل البيع');return}
@@ -563,9 +640,9 @@ $('pay').onclick=async()=>{
   const recs=[];for(let i=0;i<lines.length;i+=MAX_LINES){const items=lines.slice(i,i+MAX_LINES);
     recs.push({id:fs.collection(sp('sales')).doc().id,items,total:sumLines(items),pay:payMode,...(payMode==='credit'?{cid:payCid}:{}),...(role==='cashier'?{shiftId:activeShift&&activeShift.id}:{})})}
   if(recs.length>1)toast('الفاتورة أكثر من '+MAX_LINES+' بنود، ستُسجَّل على '+recs.length+' فواتير');
-  setPend(pend().concat(recs));       // يُحفظ قبل الإرسال
-  cart={};busy=true;drawCart();drawPend();
-  await flush();
+  if(!setPend(pend().concat(recs))){toast('تعذر حفظ الفاتورة على الجهاز (التخزين ممتلئ). لم تُمسح السلة');return}   // يُحفظ محليًا قبل أي إرسال، وإن فشل الحفظ تبقى السلة
+  cart={};drawCart();drawPend();toast(isOff()?'حُفظت الفاتورة ✓ وستُرسل عند عودة الاتصال':'حُفظت الفاتورة ✓');
+  SY.fails=0;runSync();    // المزامنة في الخلفية: البيع التالي غير معطّل
 };
 $('clr').onclick=()=>{cart={};drawCart()};
 
@@ -957,7 +1034,7 @@ async function loadCust(more){
   const showBal=can('customersView');$('cstats').classList.toggle('hide',!showBal);
   custShown=more?custShown+PAGE:PAGE;
   try{
-    if(showBal)await ensureAccts(custList().slice(0,custShown).map(c=>c.id));
+    if(showBal){await ensureAccts(custList().slice(0,custShown).map(c=>c.id));cacheSave('accts',accts)}
     else accts={};
   }catch(e){if(!NET_ERR.includes(e&&e.code)&&e&&e.code!=='unavailable')fail(e);else toast('لا يوجد اتصال: تُعرض آخر أرصدة محفوظة')}
   drawCust();
@@ -1002,8 +1079,8 @@ $('cadd').onclick=async()=>{
 };
 /* ---------- الدفعات: طابور محلي (يُحفظ قبل الإرسال) + معرّف ثابت = لا تكرار ولا ضياع عند انقطاع الاتصال ---------- */
 const payKey=()=>'pendpay_'+shop+'_'+uid,failKey=()=>'failpay_'+shop+'_'+uid;
-const pendPay=()=>uid?load(payKey(),[]):[],setPendPay=a=>save(payKey(),a);
-const failPay=()=>uid?load(failKey(),[]):[],setFailPay=a=>save(failKey(),a);
+const pendPay=()=>uid?load(payKey(),[]):[],setPendPay=a=>saveCritical(payKey(),a);
+const failPay=()=>uid?load(failKey(),[]):[],setFailPay=a=>saveCritical(failKey(),a);
 async function sendPayment(rec){   // وثيقة دفعة + قيد دفتر + خفض الرصيد (+ نقد الوردية للكاشير) في دفعة ذرّية واحدة
   const b=fs.batch(),sid=rec.shiftId||null;
   b.set(fs.doc(sp('payments/'+rec.id)),{cid:rec.cid,amount:rec.amount,by:me.displayName,uid,t:F.serverTimestamp(),method:rec.method,...(sid?{shiftId:sid}:{})});
@@ -1023,7 +1100,7 @@ async function settlePay(rec){
   }
 }
 let flushingP=false;
-async function flushPay(){
+async function flushPay(quiet){
   if(flushingP||!uid||role==='root')return;flushingP=true;let ok=0,denied=0,wait=0;
   try{
     for(const rec of pendPay().slice()){
@@ -1036,8 +1113,8 @@ async function flushPay(){
   if(role==='cashier')await loadActiveShift().catch(()=>{});
   if(tabNo==='cust')loadCust();
   if(denied)toast('رُفضت دفعة محفوظة (الوردية أو الرصيد تغيّر). راجعها في تبويب العملاء');
-  else if(wait)toast('لا يوجد اتصال. الدفعة محفوظة وستُرسل تلقائيًا دون تكرار');
-  else if(ok)toast('سُجّلت الدفعة ✓');
+  else if(wait){if(!quiet)toast('لا يوجد اتصال. الدفعة محفوظة وستُرسل تلقائيًا دون تكرار')}
+  else if(ok&&!quiet)toast('سُجّلت الدفعة ✓');
 }
 function drawPfail(){
   const box=$('pfail');if(!box)return;box.innerHTML='';const pp=pendPay(),ff=failPay();box.classList.toggle('hide',!pp.length&&!ff.length);
@@ -1060,8 +1137,8 @@ async function payFor(c,bal){
     chips:[['سداد كامل الدين','amt',bal]]});
   if(!dv)return;
   const rec={id:fs.collection(sp('payments')).doc().id,cid:c.id,name:c.name,amount:dv.amt,method:dv.method==='other'?'other':'cash',...(role==='cashier'?{shiftId:activeShift.id}:{})};
-  setPendPay(pendPay().concat([rec]));     // يُحفظ قبل الإرسال: لا تضيع عند انقطاع الاتصال أو إغلاق الصفحة
-  drawCust();await flushPay();
+  if(!setPendPay(pendPay().concat([rec]))){toast('تعذر حفظ الدفعة على الجهاز (التخزين ممتلئ). لم تُسجَّل');return}   // يُحفظ قبل الإرسال: لا تضيع عند انقطاع الاتصال أو إغلاق الصفحة
+  drawCust();drawPend();toast(isOff()?'حُفظت الدفعة ✓ وستُرسل عند عودة الاتصال':'حُفظت الدفعة ✓');SY.fails=0;runSync();
 }
 let ledPager=null,ledCust=null,ledName='',ledN=0;
 async function showLedger(c,more){
@@ -1263,15 +1340,16 @@ $('codein').addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault(
 
 let shiftErr=false;
 async function loadActiveShift(){
-  activeShift=null;shiftErr=false;
-  if(role!=='cashier')return;
+  shiftErr=false;
+  if(role!=='cashier'){activeShift=null;return}
   try{
-    const md=await fs.doc(sp('members/'+uid)).get();     // اقرأ المؤشّر الحالي (قد تُغلق الوردية من جهاز آخر)
+    const md=await withTimeout(fs.doc(sp('members/'+uid)).get(),7000);     // اقرأ المؤشّر الحالي (قد تُغلق الوردية من جهاز آخر)
     if(md.exists)me.activeShiftId=md.data().activeShiftId||null;
-    const id=me.activeShiftId;
-    if(id){const d=await fs.doc(sp('shifts/'+id)).get();
-      if(d.exists&&d.data().status==='open')activeShift={id,...d.data(),cashSales:Number(d.data().cashSales)||0,cashIn:Number(d.data().cashIn)||0,cashRefunds:Number(d.data().cashRefunds)||0};
+    const id=me.activeShiftId;let next=null;
+    if(id){const d=await withTimeout(fs.doc(sp('shifts/'+id)).get(),7000);
+      if(d.exists&&d.data().status==='open')next={id,...d.data(),cashSales:Number(d.data().cashSales)||0,cashIn:Number(d.data().cashIn)||0,cashRefunds:Number(d.data().cashRefunds)||0};
       else if(d.exists){me.activeShiftId=null}}           // مؤشّر قديم لوردية مغلقة
+    activeShift=next;
     cacheSave('shift',activeShift?{...activeShift}:null);
   }catch(e){const sc=isNetErr(e)?cacheLoad('shift'):null;
     if(sc){activeShift=sc.v?{...sc.v,fromCache:true}:null;me.activeShiftId=activeShift?activeShift.id:null;shiftErr=false;usingCache=true;netBanner();drawCart();return}
@@ -1425,34 +1503,43 @@ function showGate(which){
   $('gate').classList.remove('hide');
   ['setup','login','chg'].forEach(x=>$(x).classList.toggle('hide',x!==which));
 }
-function resetState(){prodsLive=false;custsLive=false;permsLive=false;usingCache=false;if($('offl'))$('offl').classList.add('hide');unsubs.forEach(f=>f());unsubs=[];costUnsub=null;custUnsub=null;perms={};custs=[];accts={};payMode='cash';payCid='';uid='';shop='';role='';me=null;prods=[];costs={};cart={};activeShift=null;repSales=[];repRets=[];legacyCost={};busy=false;if($('pend'))$('pend').classList.add('hide')}
+function resetState(){clearTimeout(SY.timer);clearInterval(SY.tick);SY.running=false;SY.fails=0;PQ={};if($('sync')){$('sync').classList.add('hide');$('syncp').classList.add('hide')}prodsLive=false;custsLive=false;permsLive=false;usingCache=false;if($('offl'))$('offl').classList.add('hide');unsubs.forEach(f=>f());unsubs=[];costUnsub=null;custUnsub=null;perms={};custs=[];accts={};payMode='cash';payCid='';uid='';shop='';role='';me=null;prods=[];costs={};cart={};activeShift=null;repSales=[];repRets=[];legacyCost={};busy=false;if($('pend'))$('pend').classList.add('hide')}
 async function enter(u){
   // الإيميل المشتق: username@shopcode.pos.invalid
   const m=(u.email||'').match(/^([^@]+)@([^.]+(?:\.[^.]+)*)\.pos\.invalid$/);
   if(!m){await deny('الحساب غير صالح');return}
   const code=m[2];
+  let instant=false;
   try{
     if(code==='admin'){
       const a=await fs.doc('admins/'+u.uid).get();
       if(!a.exists){await deny('الحساب غير مفعّل');return}
       uid=u.uid;role='root';me={displayName:m[1]};shop='';
     }else{
-      const [sd,md]=await Promise.all([fs.doc('shops/'+code).get(),fs.doc('shops/'+code+'/members/'+u.uid).get()]);
-      if(!md.exists||!sd.exists||md.data().active!==true||sd.data().active!==true){await deny('الحساب أو المحل غير مفعّل');return}
-      uid=u.uid;shop=code;me=md.data();role=me.role;
-      if(me.mustChangePassword){showGate('chg');return}
-      $('ttl').firstChild.textContent=sd.data().name+' ';
-      save('prof_'+u.uid,{code,shopName:sd.data().name,me:{displayName:me.displayName,role:me.role,username:me.username||m[1],activeShiftId:me.activeShiftId||null}});
+      const pc=load('prof_'+u.uid,null);
+      if(pc&&pc.code===code&&pc.me&&(pc.me.role==='manager'||pc.me.role==='cashier')){   // فتح فوري بالملف المحفوظ؛ يُتحقق من الخادم في الخلفية ولا يُنتظر
+        uid=u.uid;shop=code;me={...pc.me};role=me.role;instant=true;$('ttl').firstChild.textContent=(pc.shopName||'')+' ';
+      }else{
+        const [sd,md]=await Promise.all([fs.doc('shops/'+code).get(),fs.doc('shops/'+code+'/members/'+u.uid).get()]);
+        if(!md.exists||!sd.exists||md.data().active!==true||sd.data().active!==true){await deny('الحساب أو المحل غير مفعّل');return}
+        uid=u.uid;shop=code;me=md.data();role=me.role;
+        if(me.mustChangePassword){showGate('chg');return}
+        $('ttl').firstChild.textContent=sd.data().name+' ';
+        save('prof_'+u.uid,{code,shopName:sd.data().name,me:{displayName:me.displayName,role:me.role,username:me.username||m[1],activeShiftId:me.activeShiftId||null}});
+      }
     }
   }catch(e){
-    const pc=isNetErr(e)?load('prof_'+u.uid,null):null;   // دون إنترنت: ندخل بالملف المحفوظ لآخر دخول ناجح؛ القواعد تفرض الصلاحيات الحقيقية عند الإرسال
-    if(pc&&pc.code===code&&pc.me&&(pc.me.role==='manager'||pc.me.role==='cashier')){uid=u.uid;shop=code;me={...pc.me};role=me.role;usingCache=true;$('ttl').firstChild.textContent=(pc.shopName||'')+' '}
+    const pc=isNetErr(e)?load('prof_'+u.uid,null):null;
+    if(pc&&pc.code===code&&pc.me&&(pc.me.role==='manager'||pc.me.role==='cashier')){uid=u.uid;shop=code;me={...pc.me};role=me.role;instant=true;usingCache=true;$('ttl').firstChild.textContent=(pc.shopName||'')+' '}
     else{await deny('تعذر التحقق من الحساب');return}
   }
   $('gate').classList.add('hide');$('out').classList.remove('hide');
   $('st').textContent='● '+me.displayName;
+  SY.last=load(lastKey(),0);hydrate();calcPQ();
+  {const c=load('cart_'+shop+'_'+uid,{});cart={};Object.keys(c||{}).forEach(k=>{if(/^[A-Za-z0-9_-]{1,100}$/.test(k)&&Number.isInteger(c[k])&&c[k]>0)cart[k]=c[k]})}
   buildTabs();
-  await loadActiveShift();
+  if(instant){loadActiveShift().then(()=>{renderShiftPanel();drawCart();drawSync();runSync()}).catch(()=>{});revalidate(u,code)}
+  else await loadActiveShift();
   if(role!=='root'){
     unsubs.push(fs.collection(sp('products')).onSnapshot(s=>{prods=s.docs.map(d=>({id:d.id,...d.data()})).sort((a,b)=>ms(a.updatedAt)-ms(b.updatedAt));prodsLive=true;usingCache=false;cacheSave('prods',prods.map(liteProd));netBanner();refresh()},e=>{if(isNetErr(e))useCacheNow();else fail(e)}));
     if(role==='manager'){syncListeners();drawPaySel()}
@@ -1462,6 +1549,18 @@ async function enter(u){
     }
   }
   tab(TABS_NOW()[0][0]);drawPend();flushAll();useCacheSoon();
+}
+async function revalidate(u,code){   // تحقق لاحق في الخلفية: إيقاف/تغيير صلاحية يسري فور الاتصال، وغياب الشبكة لا يعطّل العمل
+  try{
+    const [sd,md]=await Promise.all([withTimeout(fs.doc('shops/'+code).get(),10000),withTimeout(fs.doc('shops/'+code+'/members/'+u.uid).get(),10000)]);
+    if(uid!==u.uid)return;
+    if(!md.exists||!sd.exists||md.data().active!==true||sd.data().active!==true){purgeLocal(u.uid,code);await deny('الحساب أو المحل غير مفعّل');return}
+    const nm=md.data();
+    if(nm.mustChangePassword){showGate('chg');return}
+    $('ttl').firstChild.textContent=sd.data().name+' ';
+    save('prof_'+u.uid,{code,shopName:sd.data().name,me:{displayName:nm.displayName,role:nm.role,username:nm.username||me.username,activeShiftId:nm.activeShiftId||null}});
+    if(nm.role!==role){toast('تغيّرت صلاحية حسابك، جارٍ إعادة التحميل');setTimeout(()=>location.reload(),900)}
+  }catch(e){}
 }
 async function deny(msg){await auth.signOut().catch(()=>{});resetState();showGate('login');$('lerr').textContent=msg}
 function start(cfg){
@@ -1490,7 +1589,11 @@ $('npb').onclick=async()=>{
     $('np1').value=$('np2').value='';me.mustChangePassword=false;await enter(auth.currentUser);
   }catch(e){$('nperr').textContent='تعذر التغيير، سجّل الدخول من جديد وأعد المحاولة'}
 };
-$('out').onclick=()=>auth.signOut();
+$('out').onclick=async()=>{
+  const n=pendCount();
+  if(n&&!await askConfirm('عمليات غير مرسلة','يوجد '+n+' عملية محفوظة على هذا الجهاز لم تُرسل بعد. ستبقى محفوظة ولن تضيع، وتُرسل عند تسجيل دخولك مرة أخرى بشرط وجود اتصال. هل تريد الخروج؟','خروج'))return;
+  const u=uid,s=shop;purgeLocal(u,s);await auth.signOut();
+};
 $('rc').onclick=()=>showGate('setup');
 $('cfgb').onclick=()=>{
   const t=$('cfg').value;const a=t.indexOf('{'),b=t.lastIndexOf('}');
@@ -1503,7 +1606,10 @@ $('cfgb').onclick=()=>{
 $('lshop').value=load('last_shop','');
 const _cfg=EMBEDDED_CONFIG||load('fb_cfg',null);
 if(_cfg)start(_cfg);else showGate('setup');
-if('serviceWorker' in navigator)window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
+if('serviceWorker' in navigator){
+  window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
+  navigator.serviceWorker.addEventListener('message',e=>{if(e.data&&e.data.type==='sw-update'&&uid)toast('نسخة جديدة من التطبيق جاهزة. أعد فتح التطبيق بعد إنهاء البيع الحالي')});
+}
 </script>
 </body>
 </html>

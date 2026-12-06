@@ -19,7 +19,7 @@
   const notify=()=>listeners.slice().forEach(l=>l());
   const rec=(k,p)=>store.reads.push({as:window.__cur||null,k,p});
   function docRef(path){return{path,id:path.split('/').pop(),
-    get:async()=>{if(store.offline)throw offErr();rec('get',path);return snap(path.split('/').pop(),store.docs[path])},
+    get:async()=>{if(store.offline||store.flaky)throw offErr();rec('get',path);return snap(path.split('/').pop(),store.docs[path])},
     set:async d=>{store.docs[path]=applyData(null,d,false);store.writes.push(path);notify()},
     update:async d=>{if(!store.docs[path])throw Object.assign(new Error('nf'),{code:'not-found'});store.docs[path]=applyData(store.docs[path],d,true);store.writes.push(path);notify()},
     delete:async()=>{delete store.docs[path];notify()},
@@ -36,14 +36,14 @@
     const needsIdx=()=>store.needIndex&&orders.length&&filters.some(f=>f.f!==orders[0].f);
     const q={path,doc:id=>docRef(path+'/'+(id||('auto'+Math.random().toString(36).slice(2,8)+(++seq)))),
       where:(f,o,v)=>colRef(path,filters.concat([{f,o,v}]),orders,lim,after),orderBy:(f,d)=>colRef(path,filters,orders.concat([{f,d}]),lim,after),limit:n=>colRef(path,filters,orders,n,after),startAfter:s=>colRef(path,filters,orders,lim,s),
-      get:async()=>{if(store.offline)throw offErr();if(needsIdx())throw Object.assign(new Error('index'),{code:'failed-precondition'});rec('list',path);const rows=run();const docs=rows.map(([p,d])=>({...snap(p.split('/').pop(),d)}));store.reads[store.reads.length-1].n=docs.length;return{docs,size:docs.length,empty:!docs.length}},
+      get:async()=>{if(store.offline||store.flaky)throw offErr();if(needsIdx())throw Object.assign(new Error('index'),{code:'failed-precondition'});rec('list',path);const rows=run();const docs=rows.map(([p,d])=>({...snap(p.split('/').pop(),d)}));store.reads[store.reads.length-1].n=docs.length;return{docs,size:docs.length,empty:!docs.length}},
       onSnapshot:(cb)=>{const fire=()=>{if(store.offline)return;rec('listen',path);const docs=run().map(([p,d])=>snap(p.split('/').pop(),d));cb({docs,size:docs.length})};const l=()=>setTimeout(fire,0);listeners.push(l);l();return()=>{const i=listeners.indexOf(l);if(i>=0)listeners.splice(i,1)}}};
     return q}
   function mkDb(){return{doc:docRef,collection:p=>colRef(p),
     batch:()=>{const ops=[];return{set:(r,d)=>{ops.push(()=>{store.docs[r.path]=applyData(null,d,false);store.writes.push(r.path)})},
       update:(r,d)=>{ops.push(()=>{store.docs[r.path]=applyData(store.docs[r.path],d,true);store.writes.push(r.path)})},
       delete:r=>{ops.push(()=>{delete store.docs[r.path]})},
-      commit:async()=>{if(store.offline)throw offErr();if(store.failNextCommit){const c=store.failNextCommit===true?'permission-denied':store.failNextCommit;store.failNextCommit=false;throw Object.assign(new Error('fail'),{code:c})}
+      commit:async()=>{store.commitAttempts=(store.commitAttempts||0)+1;if(store.offline||store.flaky||localStorage.getItem('fake_failcommit')==='1')throw offErr();if(store.failNextCommit){const c=store.failNextCommit===true?'permission-denied':store.failNextCommit;store.failNextCommit=false;throw Object.assign(new Error('fail'),{code:c})}
         ops.forEach(f=>f());notify();if(store.loseAckNextCommit){store.loseAckNextCommit=false;throw Object.assign(new Error('ack lost'),{code:'unavailable'})}}}},
     runTransaction:async fn=>{const ops=[];const tx={get:async r=>{rec('get',r.path);return snap(r.id,store.docs[r.path])},update:(r,d)=>ops.push(()=>{store.docs[r.path]=applyData(store.docs[r.path],d,true)}),set:(r,d)=>ops.push(()=>{store.docs[r.path]=applyData(null,d,false)})};await fn(tx);ops.forEach(f=>f());notify()}}}
   function mkAuth(app){const a={currentUser:(()=>{if(app.secondary)return null;const e=localStorage.getItem('fake_auth'),u=e&&store.users[e];return u?{uid:u.uid,email:e,updatePassword:async()=>{}}:null})(),_cbs:[],
