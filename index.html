@@ -414,11 +414,43 @@ function calcPQ(){PQ={};if(uid)pend().forEach(r=>(r.items||[]).forEach(l=>{PQ[l.
 // الفواتير الجديدة: items مصفوفة. الفواتير المرحَّلة قديمًا قد تكون خريطة {pid:{...}} فنوحّدها
 const linesOf=x=>Array.isArray(x.items)?x.items:Object.entries(x.items||{}).map(([pid,i])=>({pid,...i}));
 
-function addToCart(p){
+/* UNITS-BEGIN  (دوال نقية تُختبر في tests/units.test.cjs) الكمية تُخزَّن دائمًا بالوحدة الأساسية (عدد صحيح) */
+const MAX_UNITS=3;
+const baseName=p=>(p&&p.unit)||'حبة';
+const unitsOf=p=>Array.isArray(p&&p.units)?p.units:[];
+function toBase(n,f){const v=Number(n)*Number(f);return Number.isInteger(v)&&v>=0?v:NaN}
+function convert(n,fromF,toF){return Number(n)*fromF/toF}
+function breakdown(q,p){
+  let r=Math.max(0,Math.floor(Number(q)||0));const parts=[];
+  [...unitsOf(p)].sort((a,b)=>b.f-a.f).forEach(u=>{const n=Math.floor(r/u.f);if(n>0){parts.push(n+' '+u.name);r-=n*u.f}});
+  if(r>0||!parts.length)parts.push(r+' '+baseName(p));
+  return parts.join(' و');
+}
+function cleanUnits(rows,base,takenCodes){
+  const out=[],names=new Set([base]),codes=new Set(takenCodes||[]);
+  for(const r of rows){
+    const name=String(r.name||'').trim();if(!name)continue;
+    if(name.length>20)return{ok:false,err:'اسم الوحدة أطول من 20 حرفًا'};
+    const f=Number(r.f);if(!Number.isInteger(f)||f<2||f>100000)return{ok:false,err:'عدد القطع في «'+name+'» يجب أن يكون رقمًا صحيحًا بين 2 و100000'};
+    if(names.has(name))return{ok:false,err:'اسم الوحدة مكرر: '+name};names.add(name);
+    const code=String(r.code||'').trim();if(code.length>64)return{ok:false,err:'الكود أطول من 64 حرفًا'};
+    if(code){if(codes.has(code))return{ok:false,err:'الكود مستخدم: '+code};codes.add(code)}
+    out.push({name,f,...(code?{code}:{})});
+  }
+  if(out.length>MAX_UNITS)return{ok:false,err:'الحد الأقصى '+MAX_UNITS+' وحدات'};
+  return{ok:true,units:out};
+}
+function findByCode(list,c){
+  for(const p of list){if(p.code&&p.code===c)return{p,f:1,unit:baseName(p)};const u=unitsOf(p).find(x=>x.code&&x.code===c);if(u)return{p,f:u.f,unit:u.name}}
+  return null;
+}
+/* UNITS-END */
+
+function addToCart(p,n=1){
   if(role==='cashier'&&!activeShift){toast('ابدأ الوردية أولًا قبل البيع');return false}
-  if((cart[p.id]||0)>=stockOf(p)){toast('المخزون ما يكفي: '+p.name);return false}
+  if((cart[p.id]||0)+n>stockOf(p)){toast('المخزون ما يكفي: '+p.name+' (المتوفر '+breakdown(stockOf(p),p)+')');return false}
   if(!cart[p.id]&&Object.keys(cart).length>=100){toast('الفاتورة وصلت الحد الأقصى (100 صنف)');return false}
-  cart[p.id]=(cart[p.id]||0)+1;drawCart();return true;
+  cart[p.id]=(cart[p.id]||0)+n;drawCart();return true;
 }
 let actx=null;
 function unlockAudio(){try{actx=actx||new (window.AudioContext||window.webkitAudioContext)();if(actx.state==='suspended')actx.resume()}catch(e){}}
@@ -439,9 +471,9 @@ function beep(ok){
 }
 function handleCode(c){
   c=String(c).trim();if(!c)return;
-  const p=prods.find(x=>x.code&&x.code===c);
-  if(!p){beep(false);toast('الكود غير مسجل: '+c);return}
-  if(addToCart(p)){beep(true);toast('✓ '+p.name)}else beep(false);
+  const m=findByCode(prods,c);
+  if(!m){beep(false);toast('الكود غير مسجل: '+c);return}
+  if(addToCart(m.p,m.f)){beep(true);toast('✓ '+m.p.name+(m.f>1?' ('+m.unit+')':''))}else beep(false);
 }
 function drawProds(){
   $('prods').innerHTML='';
@@ -449,7 +481,7 @@ function drawProds(){
     const q=stockOf(p);const b=document.createElement('button');b.className='prod'+(q<=0?' out':'');
     b.innerHTML='<b></b><span></span><small></small>';
     b.querySelector('b').textContent=p.name;b.querySelector('span').textContent=fmt(p.price);
-    b.querySelector('small').textContent='المتوفر: '+q;
+    b.querySelector('small').textContent='المتوفر: '+(unitsOf(p).length?breakdown(q,p):q);
     b.onclick=()=>addToCart(p);
     $('prods').appendChild(b);
   });
@@ -468,6 +500,8 @@ function drawCart(){
     const [m,pl]=r.querySelectorAll('button');
     m.onclick=()=>{cart[id]--;if(cart[id]<=0)delete cart[id];drawCart()};
     pl.onclick=()=>{if(cart[id]>=stockOf(p)){toast('المخزون ما يكفي');return}cart[id]++;drawCart()};
+    if(unitsOf(p).length){const nn=r.querySelector('.n'),s=document.createElement('small');s.style.cssText='display:block;color:var(--mute)';s.textContent=breakdown(q,p);nn.appendChild(s);
+      unitsOf(p).forEach(u=>{const ub=document.createElement('button');ub.type='button';ub.className='ghost';ub.style.cssText='min-height:34px;padding:2px 8px;margin:4px 0 0;margin-inline-end:4px;font-size:13px';ub.textContent='+ '+u.name+' ('+u.f+')';ub.onclick=()=>{addToCart(p,u.f)};nn.appendChild(ub)})}
     box.appendChild(r);
   });
   $('sum').textContent=fmt(sum);$('pay').disabled=!sum||busy||!payMode||!can(payMode)||(payMode==='credit'&&!payCid)||(role==='cashier'&&(!activeShift||(payMode==='cash'&&activeShift.v!==2)));
@@ -753,6 +787,39 @@ async function adjustQty(p,to){
     tx.update(ref,{qty:to,updatedAt:F.serverTimestamp(),lastAudit:a});
   });
 }
+/* ---------- وحدات القياس: إعداد الوحدات للصنف + التوريد بوحدة ---------- */
+async function editUnits(p){
+  const us=unitsOf(p);
+  if(us.length>2){toast('هذا الصنف فيه أكثر من وحدتين، لا يمكن تعديله من هنا');return}
+  const f=[{key:'base',label:'اسم الوحدة الأساسية (الأصغر، يُباع بها)',value:baseName(p),required:true,err:'اكتب اسم الوحدة الأساسية'}];
+  for(let i=0;i<2;i++){const u=us[i]||{};
+    f.push({key:'n'+i,label:'وحدة أكبر '+(i+1)+' (مثال: كرتون). اتركها فارغة لعدم استخدامها',value:u.name||''},
+      {key:'f'+i,label:'عدد '+baseName(p)+' في وحدة '+(i+1),value:u.f||''},
+      {key:'c'+i,label:'باركود وحدة '+(i+1)+' (اختياري)',value:u.code||''});}
+  const v=await askForm({title:'وحدات القياس: '+p.name,msg:'الكمية تُحفظ دائمًا بالوحدة الأساسية، والبيع بالوحدة الكبرى يخصم عدد قطعها بسعر القطعة.',icon:'⚖',ok:'حفظ',fields:f});
+  if(!v)return;
+  const taken=[];prods.forEach(x=>{if(x.id!==p.id){if(x.code)taken.push(x.code);unitsOf(x).forEach(u=>u.code&&taken.push(u.code))}});if(p.code)taken.push(p.code);
+  const res=cleanUnits([0,1].map(i=>({name:v['n'+i],f:v['f'+i],code:v['c'+i]})),v.base.trim().slice(0,20),taken);
+  if(!res.ok){toast(res.err);return}
+  await editProduct(p,{unit:v.base.trim().slice(0,20),units:res.units},{field:'units',from:JSON.stringify(us),to:JSON.stringify(res.units),unit:v.base.trim().slice(0,20)});
+  toast('حُفظت الوحدات ✓');
+}
+async function restockUnits(p){
+  const us=unitsOf(p),opts=[['1',baseName(p)],...us.map((u,i)=>[String(i+2),u.name+' ('+u.f+' '+baseName(p)+')'])];
+  const v=await askForm({title:'توريد بوحدة: '+p.name,msg:'المتوفر الآن: '+breakdown(stockOf(p),p),icon:'📦',ok:'توريد',fields:[
+    {key:'n',label:'العدد',type:'number',min:1,max:1000000,int:true,err:'أدخل عددًا صحيحًا أكبر من صفر'},{key:'u',label:'الوحدة',options:opts,value:'1'}]});
+  if(!v)return;
+  const un=v.u==='1'?{name:baseName(p),f:1}:us[+v.u-2],add=toBase(v.n,un.f);
+  if(!(add>0)||add>1e9){toast('الكمية غير صالحة');return}
+  await fs.runTransaction(async tx=>{
+    const ref=fs.doc(sp('products/'+p.id)),s=await tx.get(ref);if(!s.exists)return;
+    const from=s.data().qty|0,to=from+add,a=newAuditId();
+    tx.set(fs.doc(sp('audit/'+a)),auditDoc('stock-adjust',p.id,{from,to,reason:'restock',unit:un.name,n:v.n,f:un.f}));
+    tx.set(fs.doc(sp('stockMoves/'+a+'_'+p.id)),moveDoc(p.id,p.name,add,'restock',a));
+    tx.update(ref,{qty:to,updatedAt:F.serverTimestamp(),lastAudit:a});
+  });
+  toast('تم التوريد: +'+add+' '+baseName(p)+' ✓');
+}
 function drawInv(){
   drawLow();
   $('ib').innerHTML='';
@@ -762,8 +829,12 @@ function drawInv(){
     tr.children[0].textContent=p.name;
     const [ico,ic,ip,iq]=tr.querySelectorAll('input');
     ico.value=p.code||'';ic.value=costNow(p.id);ip.value=p.price;iq.value=stockOf(p);
+    if(unitsOf(p).length){const sm=document.createElement('small');sm.style.cssText='display:block;color:var(--mute)';sm.textContent=breakdown(stockOf(p),p);iq.parentNode.appendChild(sm)}
+    {const dl=tr.querySelector('.del'),box=dl.parentNode;
+      const ub=document.createElement('button');ub.type='button';ub.className='ghost';ub.textContent='الوحدات';ub.onclick=()=>editUnits(p).catch(fail);box.appendChild(ub);
+      if(unitsOf(p).length){const rb=document.createElement('button');rb.type='button';rb.className='ghost';rb.textContent='توريد بوحدة';rb.onclick=()=>restockUnits(p).catch(fail);box.appendChild(rb)}}
     tr.querySelector('.profit').textContent=fmt(p.price-costNow(p.id));
-    ico.onchange=()=>{const v=ico.value.trim();if(v&&prods.some(x=>x.id!==p.id&&x.code===v)){toast('الكود مستخدم لصنف ثاني');ico.value=p.code||'';return}
+    ico.onchange=()=>{const v=ico.value.trim();if(v&&findByCode(prods.filter(x=>x.id!==p.id),v)){toast('الكود مستخدم لصنف ثاني');ico.value=p.code||'';return}
       editProduct(p,{code:v},{field:'code',from:p.code||'',to:v}).catch(fail)};
     ip.onchange=()=>{const v=Math.max(0,+ip.value||0);editProduct(p,{price:v},{field:'price',from:p.price,to:v}).catch(fail)};
     ic.onchange=()=>setCost(p,Math.max(0,+ic.value||0)).catch(fail);
@@ -780,7 +851,7 @@ function drawInv(){
 $('padd').onclick=async()=>{
   const n=$('pn').value.trim(),code=$('pcode').value.trim(),c=parseFloat($('pc').value),p=parseFloat($('pp').value),q=parseInt($('pq').value);
   if(!n||isNaN(c)||isNaN(p)||isNaN(q)||c<0||p<0||q<0){toast('عبّي الاسم والتكلفة والبيع والعدد');return}
-  if(code&&prods.some(x=>x.name!==n&&x.code===code)){toast('الكود مستخدم لصنف ثاني');return}
+  if(code&&findByCode(prods.filter(x=>x.name!==n),code)){toast('الكود مستخدم لصنف ثاني');return}
   try{
     const ex=prods.find(x=>x.name===n),a=newAuditId(),b=fs.batch();
     if(ex){   // صنف موجود: توريد (زيادة الكمية) وتحديث السعر والتكلفة بتدقيق واحد
@@ -1269,7 +1340,7 @@ function bkPlan(data){
     if(ids.has(id)){plan.skip.exists++;return}
     if(names.has(x.name)||(x.code&&codes.has(x.code))){plan.skip.dup++;return}
     ids.add(id);names.add(x.name);if(x.code)codes.add(x.code);
-    plan.products.push({id,name:x.name,code:x.code||'',price:x.price,qty:x.qty,active:x.active!==false,cost:cost[id]??0});
+    plan.products.push({id,name:x.name,code:x.code||'',price:x.price,qty:x.qty,active:x.active!==false,cost:cost[id]??0,...(()=>{const base=typeof x.unit==='string'&&x.unit&&x.unit.length<=20?x.unit:'حبة',r=cleanUnits(Array.isArray(x.units)?x.units:[],base,[]);return r.ok&&r.units.length?{unit:base,units:r.units}:{}})()});
   });
   const cids=new Set(custs.map(x=>x.id)),keys=new Set(custs.map(x=>x.name+'|'+(x.phone||'')));
   Object.entries(data.customers||{}).forEach(([id,x])=>{
@@ -1303,7 +1374,7 @@ async function bkRestore(file){
     for(const x of plan.products)await step(async()=>{
       const a=newAuditId(),b=fs.batch();
       b.set(fs.doc(sp('audit/'+a)),auditDoc('product-create',x.id,{name:x.name,price:x.price,cost:x.cost,qty:x.qty,restored:true}));
-      b.set(fs.doc(sp('products/'+x.id)),{name:x.name,code:x.code,price:x.price,qty:x.qty,active:x.active,updatedAt:F.serverTimestamp(),lastAudit:a});
+      b.set(fs.doc(sp('products/'+x.id)),{name:x.name,code:x.code,price:x.price,qty:x.qty,active:x.active,...(x.units?{unit:x.unit,units:x.units}:{}),updatedAt:F.serverTimestamp(),lastAudit:a});
       b.set(fs.doc(sp('costHistory/'+a+'_'+x.id)),costEntry(a,x.id,x.cost));
       if(x.qty>0)b.set(fs.doc(sp('stockMoves/'+a+'_'+x.id)),moveDoc(x.id,x.name,x.qty,'initial',a));
       await b.commit();

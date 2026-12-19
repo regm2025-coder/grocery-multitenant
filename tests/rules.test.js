@@ -1507,3 +1507,44 @@ const OP = (db, cid, amount, o = {}) => {
   b.update(D(db, `shops/shopa/customerAccounts/${cid}`), { balance: increment(o.delta ?? amount), lastEntry: id });
   return b;
 };
+
+// ============================ K. multi-unit products (units stored on the product; qty stays in base pieces) ============================
+const U = (o = {}) => ({ name: 'كرتون', f: 12, ...o });
+const mkProd = (db, id, extra = {}, aid = 'au1') => {
+  const b = writeBatch(db);
+  b.set(D(db, `shops/shopa/audit/${aid}`), auditDoc('product-create', id));
+  b.set(D(db, `shops/shopa/products/${id}`), { name: 'منتج ' + id, code: 'c' + id, price: 5, qty: 0, active: true, updatedAt: serverTimestamp(), lastAudit: aid, ...extra });
+  return b;
+};
+test('UNITS: manager creates a product with a base unit and up to 3 valid units; bad shapes are refused', async () => {
+  await assertSucceeds(mkProd(mgrA(), 'u1', { unit: 'حبة', units: [U(), U({ name: 'علبة', f: 6, code: '9001' })] }).commit());
+  await assertSucceeds(mkProd(mgrA(), 'u2', { units: [] }, 'au2').commit());
+  await assertSucceeds(mkProd(mgrA(), 'u3', { units: [U({ name: 'a' }), U({ name: 'b', f: 2 }), U({ name: 'c', f: 100000 })] }, 'au3').commit());
+  const bad = [[U({ name: '' })], [U({ f: 1 })], [U({ f: 12.5 })], [U({ f: '12' })], [U({ f: 100001 })], [U({ name: 'x'.repeat(21) })],
+    [U({ code: 'x'.repeat(65) })], [U({ code: 5 })], [U({ extra: 1 })], [{ name: 'كرتون' }], ['كرتون'], [U(), U({ name: 'b' }), U({ name: 'c' }), U({ name: 'd' })], 'كرتون', { name: 'x', f: 3 }];
+  let i = 0; for (const units of bad) await assertFails(mkProd(mgrA(), 'ub' + i, { units }, 'aub' + (i++)).commit());
+  await assertFails(mkProd(mgrA(), 'ub20', { unit: '' }, 'aub20').commit());
+  await assertFails(mkProd(mgrA(), 'ub21', { unit: 'x'.repeat(21) }, 'aub21').commit());
+  await assertFails(mkProd(mgrA(), 'ub22', { unit: 5 }, 'aub22').commit());
+  await assertFails(mkProd(cas1(), 'uc1', { units: [U()] }).commit());                       // cashier cannot create products
+  await assertFails(mkProd(mgrB(), 'uc2', { units: [U()] }).commit());                       // other shop
+});
+test('UNITS: only the manager edits units, with an audit doc; cashiers and other shops cannot', async () => {
+  await assertSucceeds(editBatch(mgrA(), 'p1', { unit: 'حبة', units: [U()], updatedAt: serverTimestamp() }).commit());
+  await assertSucceeds(editBatch(mgrA(), 'p1', { units: [], updatedAt: serverTimestamp() }, { aid: 'a2' }).commit());
+  await assertFails(editBatch(mgrA(), 'p1', { units: [U({ f: 0 })], updatedAt: serverTimestamp() }, { aid: 'a3' }).commit());
+  await assertFails(editBatch(mgrA(), 'p1', { units: [U()], updatedAt: serverTimestamp() }, { aid: 'a4', noAuditRef: true }).commit());   // no audit reference
+  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/products/p1'), { units: [U()] }));                                                    // no audit at all
+  await assertFails(updateDoc(D(cas1(), 'shops/shopa/products/p1'), { units: [U()] }));
+  await assertFails(updateDoc(D(cas1(), 'shops/shopa/products/p1'), { unit: 'x' }));
+  await assertFails(editBatch(mgrB(), 'p1', { units: [U()], updatedAt: serverTimestamp() }, { aid: 'a5' }).commit());
+});
+test('UNITS: selling a whole carton is an ordinary sale of f base pieces at the base price (no rule change); units are read-only to cashiers during a sale', async () => {
+  await env.withSecurityRulesDisabled(async (c) => setDoc(D(c.firestore(), 'shops/shopa/products/pu'), { name: 'مياه', code: '555', price: 2, qty: 30, active: true, unit: 'حبة', units: [U()] }));
+  await assertSucceeds(saleBatch(cas1(), 'sUnit1', 'casA1', 'CAS1', [{ pid: 'pu', p: 2, q: 12 }]).commit());      // 1 carton = 12 pieces
+  eq((await sdoc('shops/shopa/products/pu')).qty, 18, 'stock in base pieces');
+  eq((await sdoc('shops/shopa/products/pu')).units[0].f, 12, 'units untouched by the sale');
+  await assertFails(saleBatch(cas1(), 'sUnit2', 'casA1', 'CAS1', [{ pid: 'pu', p: 24, q: 1 }]).commit());          // a carton priced as one piece is refused
+  await assertFails(saleBatch(cas1(), 'sUnit3', 'casA1', 'CAS1', [{ pid: 'pu', p: 2, q: 19 }]).commit());          // cannot sell more than the stock in pieces
+  eq((await sdoc('shops/shopa/products/pu')).qty, 18, 'refused sales change nothing');
+});

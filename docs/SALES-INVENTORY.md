@@ -75,3 +75,12 @@ All additive, manager-only, immutable records. **The rules change is NOT deploye
 | Summary: customer debts, supplier debts, stock value | محاسبة ← ملخص | read only |
 
 Not done (needs a decision, see the report): multi-unit products, avg-cost, card/transfer/discount/free-item/partial payment on an invoice, invoice cancel/edit history. Purchases do not change stock by themselves (use the inventory restock), so a purchase and its stock-in are two steps.
+
+## M2: multi-unit products
+
+- A product keeps `qty` in **base pieces** (int). Optional `unit` (base unit name, default «حبة») and `units` (up to 3 packs, UI offers 2): `{name, f, code?}` where `f` = base pieces in the pack (int 2..100000) and `code` = the pack's own barcode.
+- Selling a pack = selling `f` base pieces at the base price, so the sale / stock / shift rules did not change (a pack price different from f x piece price is **not** supported: the rules force line price = product price).
+- Cashier: `+ كرتون (12)` buttons in the cart line, scanning a pack barcode adds `f` pieces, stock shown as «2 كرتون و6 حبة».
+- Manager: «الوحدات» (set units, audited as product-edit/field units), «توريد بوحدة» (restock in packs: audit + stock move in pieces).
+- Rules: `validUnits` in `validProduct` (manager create/edit only, so the sale path pays no extra rule cost). Emulator section K; pure helpers tested in `tests/units.test.cjs`.
+- Backup export carries units; restore keeps valid units.

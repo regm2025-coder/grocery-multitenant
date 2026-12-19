@@ -360,16 +360,29 @@ service cloud.firestore {
     // ids that get concatenated into document paths must be plain strings without '/'
     function safeId(x) { return x is string && x.size() > 0 && x.size() <= 100 && !x.matches('.*/.*'); }
 
+    // Multi-unit products: qty is ALWAYS stored in the base unit (an int). units = up to 3 extra units, each
+    // {name, f (base pieces per unit, int 2..100000), code (optional barcode of that pack)}. Sales stay in base
+    // pieces at the base price (a carton sale = f pieces), so the sale / stock rules are untouched.
+    function unitOk(u, i) {
+      return i >= u.size()
+        || (u[i] is map && u[i].keys().hasOnly(['name','f','code']) && u[i].keys().hasAll(['name','f'])
+            && validText(u[i].name, 20) && u[i].f is int && u[i].f >= 2 && u[i].f <= 100000
+            && (!('code' in u[i]) || (u[i].code is string && u[i].code.size() <= 64)));
+    }
+    function validUnits(u) { return u is list && u.size() <= 3 && unitOk(u, 0) && unitOk(u, 1) && unitOk(u, 2); }
+
     // Product docs are cashier-readable: NO cost/profit key may ever exist here.
     function validProduct() {
       let d = request.resource.data;
-      return onlyKeys(['name','code','price','qty','active','updatedAt','lastSale','lastLine','lastAudit','lastReturn'])
+      return onlyKeys(['name','code','price','qty','active','updatedAt','lastSale','lastLine','lastAudit','lastReturn','unit','units'])
         && hasKeys(['name','price','qty'])
         && validText(d.name, 100)
         && d.price is number && d.price >= 0
         && d.qty is int && d.qty >= 0
         && (!('code' in d)       || (d.code is string && d.code.size() <= 64))
         && (!('active' in d)     || d.active is bool)
+        && (!('unit' in d)       || validText(d.unit, 20))
+        && (!('units' in d)      || validUnits(d.units))
         && (!('updatedAt' in d)  || d.updatedAt is timestamp)
         && (!('lastSale' in d)   || safeId(d.lastSale))
         && (!('lastLine' in d)   || (d.lastLine is int && d.lastLine >= 0 && d.lastLine < 6))
@@ -444,7 +457,7 @@ service cloud.firestore {
       let b = resource.data;
       let au = getAfter(auditPath(s, d.lastAudit)).data;
       return validProduct()
-        && d.diff(b).affectedKeys().hasOnly(['name','code','price','qty','active','updatedAt','lastAudit'])
+        && d.diff(b).affectedKeys().hasOnly(['name','code','price','qty','active','updatedAt','lastAudit','unit','units'])
         && 'lastAudit' in d && d.lastAudit != b.get('lastAudit', '')
         && !exists(auditPath(s, d.lastAudit))
         && existsAfter(auditPath(s, d.lastAudit))
