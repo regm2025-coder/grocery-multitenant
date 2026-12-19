@@ -59,3 +59,19 @@
 - **حفظ فوري:** الفاتورة/الدفعة تُحفظ محليًا (ويفشل البيع صراحةً إن امتلأ التخزين، وتبقى السلة) ثم تُرسل في الخلفية؛ البيع التالي غير معطّل، والمخزون المعروض يخصم الكميات المنتظرة.
 - **مزامنة ذكية:** تُجدول فقط عند وجود عمليات، تتوقف دون اتصال وفي الخلفية، وتتباعد (4ث، 8، 16 … حتى 5 دقائق مع عشوائية). معرّفات ثابتة + تحقق من الخادم قبل إعادة الإرسال = لا تكرار. شارة حالة في الأعلى ولوحة تفاصيل (معلّقة/مرفوضة/آخر مزامنة/المحاولة التالية/مزامنة الآن).
 - **الخصوصية:** الخروج الصريح يمسح نسخ البيانات والملف الشخصي من الجهاز ويُبقي الطوابير غير المرسلة (مع تأكيد قبل الخروج).
+
+## M1: accounting add-ons (branch `dev/muyasir-upgrade`)
+
+All additive, manager-only, immutable records. **The rules change is NOT deployed** (CI deploys rules only from `feature/sales-inventory`); until a rules publish is approved the new tab will be refused by the live ruleset.
+
+| Feature | Where | Rules (Emulator tests, section J) |
+|---|---|---|
+| Exchange-rate history (SAR, USD per YER) | محاسبة ← أسعار الصرف | `rates`: append-only, manager only |
+| Expenses / deposits / withdrawals, any currency, rate snapshot, cancel by mirror `void` entry | محاسبة ← الصندوق | `cashMoves`: yer = amount x rate, `v_<id>` void once, no edit/delete |
+| Suppliers: purchases, payments, statement (printable) | محاسبة ← الموردون | `suppliers`, `supplierAccounts`, `supplierLedger`: atomic balance + ledger, no overpay, no replay |
+| Customer opening balance (once per customer) | العملاء ← رصيد افتتاحي | ledger type `opening`, id `o_<cid>` |
+| Receipt print / share (no cost, no profit) | البيع ← آخر فاتورة، فواتيري | client only |
+| Low-stock alert + stocktake (applies "correction" with audit + stock move) | المخزون | client only (existing rules) |
+| Summary: customer debts, supplier debts, stock value | محاسبة ← ملخص | read only |
+
+Not done (needs a decision, see the report): multi-unit products, avg-cost, card/transfer/discount/free-item/partial payment on an invoice, invoice cancel/edit history. Purchases do not change stock by themselves (use the inventory restock), so a purchase and its stock-in are two steps.
