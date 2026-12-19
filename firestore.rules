@@ -25,6 +25,11 @@ service cloud.firestore {
     function paymentPath(s, id)  { return /databases/$(database)/documents/shops/$(s)/payments/$(id); }
     function srPath(s, id)    { return /databases/$(database)/documents/shops/$(s)/saleReturns/$(id); }
 
+    function supplierPath(s, id)  { return /databases/$(database)/documents/shops/$(s)/suppliers/$(id); }
+    function supplierAccountPath(s, id) { return /databases/$(database)/documents/shops/$(s)/supplierAccounts/$(id); }
+    function cashMovePath(s, id)  { return /databases/$(database)/documents/shops/$(s)/cashMoves/$(id); }
+
+    function supplierLedgerPath(s, id) { return /databases/$(database)/documents/shops/$(s)/supplierLedger/$(id); }
     function shiftPath(s, id) { return /databases/$(database)/documents/shops/$(s)/shifts/$(id); }
 
     // ---------- identity helpers ----------
@@ -293,7 +298,7 @@ service cloud.firestore {
         && !exists(ledgerPath(s, d.lastEntry))
         && existsAfter(ledgerPath(s, d.lastEntry))
         && e.cid == c
-        && math.abs((d.balance - b.balance) - (e.type == 'credit' ? e.amount : -e.amount)) < 0.005;
+        && math.abs((d.balance - b.balance) - ((e.type == 'credit' || e.type == 'opening') ? e.amount : -e.amount)) < 0.005;
     }
     // Immutable ledger. credit = created with a credit sale (its total); payment = created with a payment doc.
     function validLedger(s, id) {
@@ -318,6 +323,10 @@ service cloud.firestore {
               && getAfter(paymentPath(s, d.ref)).data.cid == d.cid
               && getAfter(paymentPath(s, d.ref)).data.uid == request.auth.uid
               && getAfter(paymentPath(s, d.ref)).data.amount == d.amount)
+            // Opening balance (a customer's debt from before the app): manager only, ONCE per customer (id o_<cid>),
+            // never on a closed account, and never together with the customer's creation (account must already exist).
+            || (d.type == 'opening' && id == 'o_' + d.cid && d.ref == d.cid && isManager(s)
+              && getAfter(customerPath(s, d.cid)).data.closed == false)
             || (d.type == 'return' && id == 'r_' + d.ref && isManager(s)
               && existsAfter(returnPath(s, d.ref))
               && getAfter(returnPath(s, d.ref)).data.uid == request.auth.uid
@@ -588,6 +597,98 @@ service cloud.firestore {
         && au.kind in ['product-create', 'product-edit', 'stock-adjust'];
     }
 
+    // ======================= accounting add-ons (manager only, immutable, additive) =======================
+    // Currency: YER is the base. A foreign amount stores the exchange rate USED AT THE TIME (YER per 1 unit) and the
+    // YER equivalent, so history never changes when today's rate changes.
+    function validMoney(d) {
+      return d.amount is number && d.amount > 0 && d.amount < 100000000
+        && d.cur in ['YER','SAR','USD']
+        && d.rate is number && d.rate > 0 && d.rate < 100000
+        && (d.cur != 'YER' || d.rate == 1)
+        && d.yer is number && math.abs(d.yer - d.amount * d.rate) < 0.01;
+    }
+    // Exchange-rate history: append-only.
+    function validRate(s) {
+      let d = request.resource.data;
+      return onlyKeys(['cur','rate','by','uid','t']) && hasKeys(['cur','rate','by','uid','t'])
+        && d.cur in ['SAR','USD'] && d.rate is number && d.rate > 0 && d.rate < 100000
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s);
+    }
+    // Expenses / deposits / withdrawals. Never edited or deleted: a mistake is cancelled by a 'void' entry
+    // (id v_<original>) that mirrors the original, so the trail stays complete.
+    function validCashMove(s, id) {
+      let d = request.resource.data;
+      return onlyKeys(['kind','amount','cur','rate','yer','cat','note','ref','by','uid','t'])
+        && hasKeys(['kind','amount','cur','rate','yer','by','uid','t'])
+        && d.kind in ['expense','deposit','withdraw','void']
+        && validMoney(d)
+        && (!('cat' in d)  || (d.cat is string && d.cat.size() <= 40))
+        && (!('note' in d) || (d.note is string && d.note.size() <= 200))
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && (d.kind == 'void'
+            ? (safeId(d.ref) && id == 'v_' + d.ref
+               && get(cashMovePath(s, d.ref)).data.kind != 'void'
+               && get(cashMovePath(s, d.ref)).data.yer == d.yer
+               && get(cashMovePath(s, d.ref)).data.cur == d.cur
+               && get(cashMovePath(s, d.ref)).data.amount == d.amount)
+            : (!('ref' in d) && !id.matches('v_.*')));
+    }
+    // Suppliers (we OWE them): the same atomic account + immutable ledger pattern as customers.
+    function validSupplierBody() {
+      let d = request.resource.data;
+      return validText(d.name, 100)
+        && (!('phone' in d) || (d.phone is string && d.phone.size() <= 30))
+        && (!('note' in d)  || (d.note is string && d.note.size() <= 200))
+        && d.closed is bool && d.updatedAt == request.time;
+    }
+    function supplierCreate(s, c) {
+      let d = request.resource.data;
+      return onlyKeys(['name','phone','note','closed','updatedAt','createdAt'])
+        && hasKeys(['name','closed','updatedAt','createdAt'])
+        && validSupplierBody() && d.createdAt == request.time && d.closed == false
+        && existsAfter(supplierAccountPath(s, c)) && getAfter(supplierAccountPath(s, c)).data.balance == 0;
+    }
+    function supplierUpdate(s, c) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let ch = d.diff(b).affectedKeys();
+      return validSupplierBody() && d.createdAt == b.createdAt
+        && (ch.hasOnly(['name','phone','note','updatedAt'])
+            || (d.closed == true && b.closed == false && ch.hasOnly(['closed','updatedAt'])
+                && get(supplierAccountPath(s, c)).data.balance == 0)
+            || (d.closed == false && b.closed == true && ch.hasOnly(['closed','updatedAt'])));
+    }
+    function supplierAccountCreate(s, c) {
+      let d = request.resource.data;
+      return onlyKeys(['balance']) && hasKeys(['balance']) && d.balance == 0
+        && !exists(supplierPath(s, c)) && existsAfter(supplierPath(s, c));
+    }
+    function supplierAccountUpdate(s, c) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let e = getAfter(supplierLedgerPath(s, d.lastEntry)).data;
+      return d.diff(b).affectedKeys().hasOnly(['balance','lastEntry'])
+        && d.balance is number && d.balance >= 0
+        && 'lastEntry' in d && safeId(d.lastEntry) && d.lastEntry != b.get('lastEntry', '')
+        && !exists(supplierLedgerPath(s, d.lastEntry))
+        && existsAfter(supplierLedgerPath(s, d.lastEntry))
+        && e.sid == c
+        && math.abs((d.balance - b.balance) - (e.type == 'purchase' ? e.yer : -e.yer)) < 0.005;
+    }
+    function validSupplierLedger(s, id) {
+      let d = request.resource.data;
+      return onlyKeys(['sid','type','amount','cur','rate','yer','inv','note','by','uid','t'])
+        && hasKeys(['sid','type','amount','cur','rate','yer','by','uid','t'])
+        && safeId(d.sid) && d.type in ['purchase','payment']
+        && validMoney(d)
+        && (!('inv' in d)  || (d.inv is string && d.inv.size() <= 40))
+        && (!('note' in d) || (d.note is string && d.note.size() <= 200))
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && existsAfter(supplierAccountPath(s, d.sid))
+        && getAfter(supplierAccountPath(s, d.sid)).data.lastEntry == id
+        && (d.type == 'payment' || get(supplierPath(s, d.sid)).data.closed == false);
+    }
+
     // One-time migration window: opened by hand in the console (platform/migration).
     function migrationOpen(s) {
       return isSuperAdmin()
@@ -739,6 +840,35 @@ service cloud.firestore {
       match /audit/{a} {
         allow read: if isManager(s);
         allow create: if isManager(s) && validAudit(s);
+        allow update, delete: if false;
+      }
+
+      // ---------- accounting add-ons: manager only ----------
+      match /rates/{id} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && validRate(s);
+        allow update, delete: if false;
+      }
+      match /cashMoves/{id} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && validCashMove(s, id);
+        allow update, delete: if false;
+      }
+      match /suppliers/{c} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && supplierCreate(s, c);
+        allow update: if isManager(s) && supplierUpdate(s, c);
+        allow delete: if false;
+      }
+      match /supplierAccounts/{c} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && supplierAccountCreate(s, c);
+        allow update: if isManager(s) && supplierAccountUpdate(s, c);
+        allow delete: if false;
+      }
+      match /supplierLedger/{id} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && validSupplierLedger(s, id);
         allow update, delete: if false;
       }
     }

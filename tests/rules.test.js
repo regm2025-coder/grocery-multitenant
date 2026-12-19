@@ -1343,3 +1343,167 @@ test('migration open for shop A only, super admin only; closing it re-locks', as
   await env.withSecurityRulesDisabled(async (c) => setDoc(D(c.firestore(), 'platform/migration'), { enabled: false, shopId: 'shopa' }));
   await assertFails(setDoc(D(root(), 'shops/shopa/sales/L3'), legacySale()));
 });
+
+// ============================ J. accounting add-ons: rates, cash moves, suppliers, customer opening balance ============================
+const sdoc = async (path) => { let d; await env.withSecurityRulesDisabled(async (c) => { d = (await getDoc(D(c.firestore(), path))).data(); }); return d; };
+const supBal = async (id) => (await sdoc(`shops/shopa/supplierAccounts/${id}`)).balance;
+const RATE = (db, cur, rate, o = {}) => setDoc(D(db, `shops/shopa/rates/${o.id ?? 'r' + Math.random().toString(36).slice(2)}`),
+  { cur, rate, by: o.by ?? 'MGRA', uid: o.uid ?? 'mgrA', t: serverTimestamp(), ...(o.x || {}) });
+test('RATES: manager appends exchange rates; history is immutable; cashiers, other shops and bad values are refused', async () => {
+  await assertSucceeds(RATE(mgrA(), 'SAR', 140, { id: 'r1' }));
+  await assertSucceeds(RATE(mgrA(), 'USD', 535.5, { id: 'r2' }));
+  await assertSucceeds(getDoc(D(mgrA(), 'shops/shopa/rates/r1')));
+  await assertFails(RATE(mgrA(), 'YER', 1));                       // base currency has no rate
+  await assertFails(RATE(mgrA(), 'EUR', 580));                     // unknown currency
+  await assertFails(RATE(mgrA(), 'SAR', 0));
+  await assertFails(RATE(mgrA(), 'SAR', -3));
+  await assertFails(RATE(mgrA(), 'SAR', 140, { uid: 'casA1' }));  // written in someone else's name
+  await assertFails(RATE(mgrA(), 'SAR', 140, { by: 'OTHER' }));
+  await assertFails(RATE(mgrA(), 'SAR', 140, { x: { t: Timestamp.fromMillis(1) } }));   // client clock
+  await assertFails(RATE(cas1(), 'SAR', 140));
+  await assertFails(RATE(mgrB(), 'SAR', 140));
+  await assertFails(RATE(anon(), 'SAR', 140));
+  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/rates/r1'), { rate: 1 }));
+  await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/rates/r1')));
+  await assertFails(getDoc(D(cas1(), 'shops/shopa/rates/r1')));
+  await assertFails(getDoc(D(mgrB(), 'shops/shopa/rates/r1')));
+});
+const CM = (db, id, kind, amount, o = {}) => {
+  const cur = o.cur ?? 'YER', rate = o.rate ?? 1;
+  return setDoc(D(db, `shops/shopa/cashMoves/${id}`), { kind, amount, cur, rate, yer: o.yer ?? amount * rate,
+    by: o.by ?? 'MGRA', uid: o.uid ?? 'mgrA', t: serverTimestamp(), ...(o.x || {}) });
+};
+test('CASH MOVES: manager records expense / deposit / withdrawal with the rate used at the time; consistency and identity are enforced', async () => {
+  await assertSucceeds(CM(mgrA(), 'e1', 'expense', 500, { x: { cat: 'كهرباء', note: 'فاتورة' } }));
+  await assertSucceeds(CM(mgrA(), 'd1', 'deposit', 1000));
+  await assertSucceeds(CM(mgrA(), 'w1', 'withdraw', 20, { cur: 'SAR', rate: 140 }));            // 20 SAR @140 = 2800 YER
+  await assertSucceeds(CM(mgrA(), 'w2', 'withdraw', 5, { cur: 'USD', rate: 535.5 }));
+  eq((await sdoc('shops/shopa/cashMoves/w1')).yer, 2800, 'yer snapshot');
+  await assertFails(CM(mgrA(), 'x1', 'expense', 20, { cur: 'SAR', rate: 140, yer: 100 }));      // YER equivalent must match amount*rate
+  await assertFails(CM(mgrA(), 'x2', 'expense', 20, { rate: 2, yer: 40 }));                      // YER rate is always 1
+  await assertFails(CM(mgrA(), 'x3', 'expense', 20, { cur: 'EUR', rate: 3 }));
+  await assertFails(CM(mgrA(), 'x4', 'expense', 0));
+  await assertFails(CM(mgrA(), 'x5', 'expense', -5));
+  await assertFails(CM(mgrA(), 'x6', 'gift', 5));
+  await assertFails(CM(mgrA(), 'x7', 'expense', 5, { uid: 'casA1' }));
+  await assertFails(CM(mgrA(), 'x8', 'expense', 5, { x: { ref: 'e1' } }));                       // ref only for voids
+  await assertFails(CM(mgrA(), 'v_fake', 'expense', 5));                                          // void ids are reserved
+  await assertFails(CM(mgrA(), 'x9', 'expense', 5, { x: { note: 'x'.repeat(201) } }));
+  await assertFails(CM(mgrA(), 'x10', 'expense', 5, { x: { extra: 1 } }));
+  await assertFails(CM(cas1(), 'x11', 'expense', 5));                                             // cashier
+  await assertFails(CM(mgrB(), 'x12', 'expense', 5));                                             // other shop
+  await assertFails(CM(anon(), 'x13', 'expense', 5));
+  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/cashMoves/e1'), { amount: 1 }));
+  await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/cashMoves/e1')));
+  await assertFails(getDoc(D(cas1(), 'shops/shopa/cashMoves/e1')));
+  await assertFails(getDoc(D(mgrB(), 'shops/shopa/cashMoves/e1')));
+});
+test('CASH MOVES: a mistaken entry is cancelled by ONE mirroring void entry (v_<id>); never deleted', async () => {
+  await assertSucceeds(CM(mgrA(), 'e2', 'expense', 300, { x: { cat: 'نقل' } }));
+  await assertFails(CM(mgrA(), 'v_e2', 'void', 299, { x: { ref: 'e2' } }));                      // amount must mirror
+  await assertFails(CM(mgrA(), 'v_e2', 'void', 300, { cur: 'SAR', rate: 1, x: { ref: 'e2' } })); // currency must mirror
+  await assertFails(CM(mgrA(), 'v_zz', 'void', 300, { x: { ref: 'e2' } }));                       // id must be v_<ref>
+  await assertFails(CM(mgrA(), 'v_nope', 'void', 300, { x: { ref: 'nope' } }));                   // original must exist
+  await assertFails(CM(mgrA(), 'v_e2', 'void', 300));                                              // ref is required
+  await assertFails(CM(cas1(), 'v_e2', 'void', 300, { x: { ref: 'e2' } }));
+  await assertSucceeds(CM(mgrA(), 'v_e2', 'void', 300, { x: { ref: 'e2' } }));
+  await assertFails(CM(mgrA(), 'v_e2', 'void', 300, { x: { ref: 'e2' } }));                       // one void per entry
+  await assertFails(CM(mgrA(), 'v_v_e2', 'void', 300, { x: { ref: 'v_e2' } }));                   // no void of a void
+  eq(await exists('shops/shopa/cashMoves/e2'), true, 'original kept');
+});
+test('SUPPLIERS: manager creates supplier + zero account atomically; cashiers/other shops refused', async () => {
+  await assertSucceeds(SUP(mgrA(), 'm1').commit());
+  eq(await supBal('m1'), 0);
+  await assertFails(SUP(mgrA(), 'm2', { balance: 100 }).commit());                                // no debt out of thin air
+  await assertFails(SUP(cas1(), 'm3').commit());
+  await assertFails(SUP(mgrB(), 'm4').commit());
+  await assertFails(SUP(mgrA(), 'm1').commit());                                                  // cannot recreate / reset an existing supplier
+  await assertFails(setDoc(D(mgrA(), 'shops/shopa/supplierAccounts/m5'), { balance: 0 }));       // account without supplier
+  await assertFails(getDoc(D(cas1(), 'shops/shopa/suppliers/m1')));
+  await assertFails(getDoc(D(cas1(), 'shops/shopa/supplierAccounts/m1')));
+  await assertFails(getDoc(D(mgrB(), 'shops/shopa/suppliers/m1')));
+  await assertSucceeds(getDoc(D(mgrA(), 'shops/shopa/suppliers/m1')));
+  await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/suppliers/m1')));
+});
+test('SUPPLIERS: purchases raise and payments lower the balance atomically with an immutable ledger entry (foreign currency uses the stored rate)', async () => {
+  await assertSucceeds(SUP(mgrA(), 'm1').commit());
+  await assertSucceeds(SL(mgrA(), 'm1', 'L1', 'purchase', 1000, { led: { inv: 'INV-7' } }).commit());
+  eq(await supBal('m1'), 1000);
+  await assertSucceeds(SL(mgrA(), 'm1', 'L2', 'purchase', 10, { cur: 'SAR', rate: 140 }).commit());   // 1400 YER
+  eq(await supBal('m1'), 2400);
+  await assertSucceeds(SL(mgrA(), 'm1', 'L3', 'payment', 400).commit());
+  eq(await supBal('m1'), 2000);
+  await assertSucceeds(SL(mgrA(), 'm1', 'L4', 'payment', 2000).commit());
+  eq(await supBal('m1'), 0);
+  await assertFails(SL(mgrA(), 'm1', 'L5', 'payment', 1).commit());                               // overpay would make the balance negative
+  eq(await supBal('m1'), 0);
+  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/supplierLedger/L1'), { amount: 1 }));
+  await assertFails(deleteDoc(D(mgrA(), 'shops/shopa/supplierLedger/L1')));
+});
+test('SUPPLIERS: no forged balance, no replay, no mismatched ledger, identity from the server', async () => {
+  await assertSucceeds(SUP(mgrA(), 'm1').commit());
+  await assertSucceeds(SL(mgrA(), 'm1', 'L1', 'purchase', 1000).commit());
+  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/supplierAccounts/m1'), { balance: 0 }));      // balance without a ledger entry
+  await assertFails(updateDoc(D(mgrA(), 'shops/shopa/supplierAccounts/m1'), { balance: 0, lastEntry: 'ghost' }));
+  await assertFails(SL(mgrA(), 'm1', 'L2', 'purchase', 500, { delta: 5000 }).commit());            // account moved more than the entry
+  await assertFails(SL(mgrA(), 'm1', 'L2', 'purchase', 500, { delta: -500 }).commit());           // wrong direction
+  await assertFails(SL(mgrA(), 'm1', 'L2', 'purchase', 500, { last: 'other' }).commit());         // marker does not point at the entry
+  await assertFails(SL(mgrA(), 'm1', 'L2', 'purchase', 500, { yer: 1 }).commit());                 // yer must equal amount*rate
+  await assertFails(SL(mgrA(), 'm1', 'L2', 'purchase', 500, { led: { uid: 'casA1' } }).commit());
+  await assertFails(SL(mgrA(), 'm1', 'L2', 'purchase', 500, { led: { by: 'X' } }).commit());
+  await assertFails(SL(mgrA(), 'm1', 'L2', 'purchase', 500, { led: { type: 'refund' } }).commit());
+  await assertFails(SL(mgrA(), 'm1', 'L2', 'purchase', 0).commit());
+  await assertFails(SL(cas1(), 'm1', 'L2', 'purchase', 500).commit());                            // cashier
+  await assertFails(SL(mgrB(), 'm1', 'L2', 'purchase', 500).commit());                            // other shop
+  await assertFails(SL(mgrA(), 'm1', 'L1', 'purchase', 1000).commit());                           // replaying L1 never double-counts
+  eq(await supBal('m1'), 1000, 'balance untouched by every refused write');
+});
+test('SUPPLIERS: closing needs a zero balance; a closed supplier takes no new purchases; reopening works', async () => {
+  const touch = (db, id, f) => updateDoc(D(db, `shops/shopa/suppliers/${id}`), { updatedAt: serverTimestamp(), ...f });
+  await assertSucceeds(SUP(mgrA(), 'm1').commit());
+  await assertSucceeds(SL(mgrA(), 'm1', 'L1', 'purchase', 100).commit());
+  await assertFails(touch(mgrA(), 'm1', { closed: true }));                                       // owes money
+  await assertSucceeds(touch(mgrA(), 'm1', { name: 'مورد جديد', phone: '777' }));
+  await assertSucceeds(SL(mgrA(), 'm1', 'L2', 'payment', 100).commit());
+  await assertFails(touch(cas1(), 'm1', { closed: true }));
+  await assertSucceeds(touch(mgrA(), 'm1', { closed: true }));
+  await assertFails(SL(mgrA(), 'm1', 'L3', 'purchase', 50).commit());
+  await assertSucceeds(touch(mgrA(), 'm1', { closed: false }));
+  await assertSucceeds(SL(mgrA(), 'm1', 'L3', 'purchase', 50).commit());
+  await assertFails(touch(mgrA(), 'm1', { createdAt: serverTimestamp() }));                       // createdAt immutable
+});
+test('OPENING BALANCE: manager sets a customer\'s pre-app debt once; it joins the statement and the balance; nobody else can', async () => {
+  await assertSucceeds(OP(mgrA(), 'k0', 250).commit());
+  eq(await balOf('k0'), 250);
+  await assertFails(OP(mgrA(), 'k0', 100).commit());                                              // only once (id o_k0 exists)
+  await assertFails(OP(mgrA(), 'k0', 100, { id: 'o_k0b' }).commit());                             // id must be o_<cid>
+  eq(await balOf('k0'), 250);
+  await assertFails(OP(cas1(), 'kNo', 100, { by: 'CAS1', uid: 'casA1' }).commit());               // cashier (even with permissions)
+  await assertFails(OP(mgrA(), 'kClosed', 100).commit());                                         // closed account
+  await assertFails(OP(mgrA(), 'k1', 100, { ref: 'zzz' }).commit());                              // ref must be the customer
+  await assertFails(OP(mgrA(), 'k1', 100, { delta: 999 }).commit());                              // account moved more than the entry
+  await assertFails(OP(mgrA(), 'k1', 100, { delta: -100 }).commit());
+  await assertFails(OP(mgrA(), 'k1', 100, { uid: 'casA1' }).commit());
+  await assertFails(OP(mgrB(), 'k1', 100).commit());                                              // other shop
+  eq(await balOf('k1'), 50, 'existing debt untouched');
+  await assertSucceeds(OP(mgrA(), 'k1', 100).commit());
+  eq(await balOf('k1'), 150);
+});
+const SUP = (db, id, o = {}) => {
+  const b = writeBatch(db);
+  b.set(D(db, `shops/shopa/suppliers/${id}`), { name: 'مورد ' + id, closed: false, updatedAt: serverTimestamp(), createdAt: serverTimestamp(), ...(o.sup || {}) });
+  b.set(D(db, `shops/shopa/supplierAccounts/${id}`), { balance: o.balance ?? 0 });
+  return b;
+};
+const SL = (db, sid, eid, type, amount, o = {}) => {
+  const b = writeBatch(db); const cur = o.cur ?? 'YER', rate = o.rate ?? 1, yer = o.yer ?? amount * rate;
+  b.set(D(db, `shops/shopa/supplierLedger/${eid}`), { sid, type, amount, cur, rate, yer, by: 'MGRA', uid: 'mgrA', t: serverTimestamp(), ...(o.led || {}) });
+  b.update(D(db, `shops/shopa/supplierAccounts/${sid}`), { balance: increment(o.delta ?? (type === 'purchase' ? yer : -yer)), lastEntry: o.last ?? eid });
+  return b;
+};
+const OP = (db, cid, amount, o = {}) => {
+  const b = writeBatch(db); const id = o.id ?? 'o_' + cid;
+  b.set(D(db, `shops/shopa/ledger/${id}`), { cid, type: 'opening', amount, ref: o.ref ?? cid, by: o.by ?? 'MGRA', uid: o.uid ?? 'mgrA', t: serverTimestamp() });
+  b.update(D(db, `shops/shopa/customerAccounts/${cid}`), { balance: increment(o.delta ?? amount), lastEntry: id });
+  return b;
+};
