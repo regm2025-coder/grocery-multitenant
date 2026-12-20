@@ -1603,7 +1603,7 @@ test('DISCOUNT on a credit sale: the debt is the discounted total; mismatching l
   await assertFails(sale1(cas1(), 'dc4', 'casA1', 'CAS1', { credit: 'k0', total: 18, sale: { disc: 2, payRef: 'x' } }, 2, 10).commit());   // credit sale carries no payRef
 });
 test('DISCOUNT worst case: six lines + card + discount + reference stays inside the rules evaluation budget', async () => {
-  await env.withSecurityRulesDisabled(async (c) => { for (let i = 1; i <= 6; i++) await setDoc(D(c.firestore(), `shops/shopa/products/w${i}`), { name: 'w' + i, code: 'w' + i, price: 5, qty: 10, active: true }); });
+  await env.withSecurityRulesDisabled(async (c) => { const adb = c.firestore(); for (let i = 1; i <= 6; i++) await setDoc(D(adb, `shops/shopa/products/w${i}`), { name: 'w' + i, code: 'w' + i, price: 5, qty: 10, active: true }); });
   await casWith({ noncash: true, discount: true });
   const lines = [1, 2, 3, 4, 5, 6].map(i => ({ pid: 'w' + i, n: 'w' + i, p: 5, q: 2 }));      // 60
   await assertSucceeds(saleBatch(cas1(), 'wc1', 'casA1', 'CAS1', lines, { total: 55, sale: { pay: 'card', payRef: 'REF-1', disc: 5 }, noShiftUpdate: true }).commit());
