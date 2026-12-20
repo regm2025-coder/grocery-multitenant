@@ -1,0 +1,909 @@
+rules_version = '2';
+
+// ============================================================================
+// Firestore Security Rules - sales, inventory, shifts, credit (published via CI deploy-rules).
+//  Roles: super admin (admins/{uid}), manager, cashier. Isolation is path-based:
+//  everything a shop owns lives under shops/{shopId}/...
+// ============================================================================
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- path helpers ----------
+    function shopPath(s)      { return /databases/$(database)/documents/shops/$(s); }
+    function memberPath(s, u) { return /databases/$(database)/documents/shops/$(s)/members/$(u); }
+    function salePath(s, id)  { return /databases/$(database)/documents/shops/$(s)/sales/$(id); }
+    function adminPath(u)     { return /databases/$(database)/documents/admins/$(u); }
+    function migrationPath()  { return /databases/$(database)/documents/platform/migration; }
+    function productPath(s, p){ return /databases/$(database)/documents/shops/$(s)/products/$(p); }
+    function movePath(s, id)  { return /databases/$(database)/documents/shops/$(s)/stockMoves/$(id); }
+    function auditPath(s, id) { return /databases/$(database)/documents/shops/$(s)/audit/$(id); }
+    function returnPath(s, id){ return /databases/$(database)/documents/shops/$(s)/returns/$(id); }
+    function permPath(s, id)  { return /databases/$(database)/documents/shops/$(s)/perms/$(id); }
+    function customerPath(s, id) { return /databases/$(database)/documents/shops/$(s)/customers/$(id); }
+    function accountPath(s, id)  { return /databases/$(database)/documents/shops/$(s)/customerAccounts/$(id); }
+    function ledgerPath(s, id)   { return /databases/$(database)/documents/shops/$(s)/ledger/$(id); }
+    function paymentPath(s, id)  { return /databases/$(database)/documents/shops/$(s)/payments/$(id); }
+    function srPath(s, id)    { return /databases/$(database)/documents/shops/$(s)/saleReturns/$(id); }
+
+    function supplierPath(s, id)  { return /databases/$(database)/documents/shops/$(s)/suppliers/$(id); }
+    function supplierAccountPath(s, id) { return /databases/$(database)/documents/shops/$(s)/supplierAccounts/$(id); }
+    function cashMovePath(s, id)  { return /databases/$(database)/documents/shops/$(s)/cashMoves/$(id); }
+
+    function supplierLedgerPath(s, id) { return /databases/$(database)/documents/shops/$(s)/supplierLedger/$(id); }
+    function shiftPath(s, id) { return /databases/$(database)/documents/shops/$(s)/shifts/$(id); }
+
+    // ---------- identity helpers ----------
+    function signedIn() { return request.auth != null; }
+
+    // Super admin = a doc admins/{uid} created by hand in the console (clients can never write it).
+    function isSuperAdmin() { return signedIn() && exists(adminPath(request.auth.uid)); }
+
+    // The membership doc exists AND is bound to the Auth account's email.
+    // get() on a missing doc is an evaluation error => the rule denies (and it costs 1 access call, not 2).
+    function hasMembershipDoc(s) {
+      return signedIn()
+        && get(memberPath(s, request.auth.uid)).data.authEmail == request.auth.token.email;
+    }
+    // Active member of an active shop. Open self-sign-up creates Auth accounts, but
+    // without a membership doc they get nothing.
+    function isActiveMember(s) {
+      return hasMembershipDoc(s)
+        && get(memberPath(s, request.auth.uid)).data.active == true
+        && get(shopPath(s)).data.active == true;
+    }
+    function isManager(s) {
+      return isActiveMember(s) && get(memberPath(s, request.auth.uid)).data.role == 'manager';
+    }
+
+    // ---- per-cashier permissions: shops/{s}/perms/{uid} (8 booleans). Managers have every permission.
+    // A missing perms doc => get() errors => denied (least privilege).
+    function permNames() {
+      return ['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount','discount','noncash'];
+    }
+    function can(s, k) {
+      return isManager(s) || get(permPath(s, request.auth.uid)).data[k] == true;
+    }
+
+    function myName(s) { return get(memberPath(s, request.auth.uid)).data.displayName; }
+
+    // ---------- generic validators ----------
+    function onlyKeys(allowed)  { return request.resource.data.keys().hasOnly(allowed); }
+    function hasKeys(required)  { return request.resource.data.keys().hasAll(required); }
+    function validText(v, maxLen) { return v is string && v.size() > 0 && v.size() <= maxLen; }
+
+    // ---------- shop id / member / product / sale validators ----------
+    function validShopId(s) {
+      return s.matches('^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$')
+        && !(s in ['admin', 'platform', 'root', 'system', 'test', 'null']);
+    }
+
+    function validNewMember(s, role) {
+      let d = request.resource.data;
+      return onlyKeys(['username','displayName','role','active','authEmail','mustChangePassword','createdAt','createdBy','lastAudit'])
+        && hasKeys(['username','displayName','role','active','authEmail','mustChangePassword','createdAt','createdBy'])
+        && d.username is string && d.username.matches('^[a-z0-9][a-z0-9._-]{1,30}$')
+        && validText(d.displayName, 60)
+        && d.role == role
+        && d.active == true
+        && d.authEmail == d.username + '@' + s + '.pos.invalid'
+        && d.mustChangePassword == true
+        && d.createdAt == request.time
+        && d.createdBy == request.auth.uid;
+    }
+
+    // Every manager action on an account needs a fresh audit doc about that account (enforced here, not in the UI).
+    function memberAudit(s, m, kind) {
+      let d = request.resource.data;
+      return 'lastAudit' in d && safeId(d.lastAudit)
+        && !exists(auditPath(s, d.lastAudit))
+        && existsAfter(auditPath(s, d.lastAudit))
+        && getAfter(auditPath(s, d.lastAudit)).data.uid == request.auth.uid
+        && getAfter(auditPath(s, d.lastAudit)).data.target == m
+        && getAfter(auditPath(s, d.lastAudit)).data.kind == kind;
+    }
+
+    // A manager may only touch cashier accounts, and only these fields.
+    function managerEditsCashier(s, m) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return b.role == 'cashier' && d.role == 'cashier'
+        && d.diff(b).affectedKeys().hasOnly(['active','displayName','mustChangePassword','lastAudit'])
+        && d.active is bool && validText(d.displayName, 60) && d.mustChangePassword is bool
+        && d.lastAudit != b.get('lastAudit', '')
+        && memberAudit(s, m, 'member-update');
+    }
+    function managerClearsShiftPointer(s, m) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return b.role == 'cashier' && b.get('activeShiftId', null) is string && d.activeShiftId == null
+        && d.diff(b).affectedKeys().hasOnly(['activeShiftId','lastAudit'])
+        && d.lastAudit != b.get('lastAudit', '')
+        && memberAudit(s, m, 'shift-force-close')
+        && existsAfter(shiftPath(s, b.activeShiftId))
+        && getAfter(shiftPath(s, b.activeShiftId)).data.status == 'closed'
+        && getAfter(shiftPath(s, b.activeShiftId)).data.forced == true;
+    }
+    function superAdminEditsMember() {
+      let d = request.resource.data;
+      return d.diff(resource.data).affectedKeys().hasOnly(['active','displayName','role','mustChangePassword'])
+        && d.active is bool && validText(d.displayName, 60)
+        && d.role in ['manager','cashier'] && d.mustChangePassword is bool;
+    }
+    function selfClearsMustChange(m) {
+      return signedIn() && request.auth.uid == m
+        && resource.data.mustChangePassword == true
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChangePassword'])
+        && request.resource.data.mustChangePassword == false;
+    }
+    function selfShiftPointer(s, m) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return isActiveMember(s) && request.auth.uid == m && b.role == 'cashier'
+        && d.diff(b).affectedKeys().hasOnly(['activeShiftId'])
+        && (((!('activeShiftId' in b) || b.activeShiftId == null)
+              && d.activeShiftId is string && safeId(d.activeShiftId)
+              && existsAfter(shiftPath(s, d.activeShiftId))
+              && getAfter(shiftPath(s, d.activeShiftId)).data.uid == request.auth.uid
+              && getAfter(shiftPath(s, d.activeShiftId)).data.status == 'open')
+            || ('activeShiftId' in b && b.activeShiftId is string && d.activeShiftId == null
+              && existsAfter(shiftPath(s, b.activeShiftId))
+              && getAfter(shiftPath(s, b.activeShiftId)).data.status == 'closed'));
+    }
+
+    function shiftAccrue(s, id) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return b.get('v', 1) == 2
+        && d.diff(b).affectedKeys().hasOnly(['cashSales','lastSale'])
+        && d.lastSale is string && safeId(d.lastSale) && d.lastSale != b.get('lastSale', '')
+        && !exists(salePath(s, d.lastSale)) && existsAfter(salePath(s, d.lastSale))
+        && getAfter(salePath(s, d.lastSale)).data.shiftId == id
+        && getAfter(salePath(s, d.lastSale)).data.uid == request.auth.uid
+        && getAfter(salePath(s, d.lastSale)).data.pay == 'cash'
+        && d.cashSales is number
+        && math.abs(d.cashSales - b.cashSales - getAfter(salePath(s, d.lastSale)).data.total) < 0.005;
+    }
+    // Cash received from customers paying their debts: only together with the cash payment doc that created it.
+    function shiftCollect(s, id) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return b.get('v', 1) == 2
+        && d.diff(b).affectedKeys().hasOnly(['cashIn','lastIn'])
+        && d.lastIn is string && safeId(d.lastIn) && d.lastIn != b.get('lastIn', '')
+        && !exists(paymentPath(s, d.lastIn)) && existsAfter(paymentPath(s, d.lastIn))
+        && getAfter(paymentPath(s, d.lastIn)).data.shiftId == id
+        && getAfter(paymentPath(s, d.lastIn)).data.uid == request.auth.uid
+        && getAfter(paymentPath(s, d.lastIn)).data.method == 'cash'
+        && d.cashIn is number
+        && math.abs(d.cashIn - b.get('cashIn', 0) - getAfter(paymentPath(s, d.lastIn)).data.amount) < 0.005;
+    }
+    // Cash paid out for a return (manager only): only together with the return doc, and never more than the drawer holds.
+    function shiftRefund(s, id) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return b.get('v', 1) == 2
+        && d.diff(b).affectedKeys().hasOnly(['cashRefunds','lastRefund'])
+        && d.lastRefund is string && safeId(d.lastRefund) && d.lastRefund != b.get('lastRefund', '')
+        && !exists(returnPath(s, d.lastRefund)) && existsAfter(returnPath(s, d.lastRefund))
+        && getAfter(returnPath(s, d.lastRefund)).data.shiftId == id
+        && getAfter(returnPath(s, d.lastRefund)).data.cashRefund > 0
+        && d.cashRefunds is number
+        && math.abs(d.cashRefunds - b.get('cashRefunds', 0) - getAfter(returnPath(s, d.lastRefund)).data.cashRefund) < 0.005
+        && b.openingCash + b.cashSales + b.get('cashIn', 0) - d.cashRefunds >= -0.005;
+    }
+    // Manager closes the shift of an absent / stopped cashier. Audited (kind shift-force-close, written to the
+    // cashier member doc in the same batch, which also clears the pointer).
+    function shiftForceClose(s, id) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let m = getAfter(memberPath(s, b.uid)).data;
+      let au = getAfter(auditPath(s, m.lastAudit)).data;
+      return d.status == 'closed' && d.forced == true && d.closedBy == request.auth.uid
+        && d.diff(b).affectedKeys().hasOnly(b.get('v', 1) == 2
+             ? ['status','actualCash','expectedCash','closedAt','closedBy','forced']
+             : ['status','cashSales','actualCash','expectedCash','closedAt','closedBy','forced'])
+        && d.cashSales is number && d.cashSales >= 0
+        && d.actualCash is number && d.actualCash >= 0
+        && d.expectedCash == b.openingCash + d.cashSales + b.get('cashIn', 0) - b.get('cashRefunds', 0)
+        && d.closedAt == request.time
+        && m.activeShiftId == null
+        && au.kind == 'shift-force-close' && au.target == b.uid && au.detail.shift == id && au.uid == request.auth.uid;
+    }
+    function shiftClose(s) {
+      let d = request.resource.data;
+      let b = resource.data;
+      return d.status == 'closed'
+        && d.diff(b).affectedKeys().hasOnly(b.get('v', 1) == 2 ? ['status','actualCash','expectedCash','closedAt']
+                                                                : ['status','cashSales','actualCash','expectedCash','closedAt'])
+        && d.cashSales is number && d.cashSales >= 0
+        && d.actualCash is number && d.actualCash >= 0
+        && d.expectedCash == b.openingCash + d.cashSales + b.get('cashIn', 0) - b.get('cashRefunds', 0)
+        && d.closedAt == request.time
+        && getAfter(memberPath(s, request.auth.uid)).data.activeShiftId == null;
+    }
+
+    // ====================== permissions, customers, credit sales, payments ======================
+    // Permission doc: 8 booleans + lastAudit. Created only together with the cashier (least-privilege defaults:
+    // only 'cash' on). Changed only by a manager, ONE permission per request, together with a fresh audit doc that
+    // records cashier, permission, old and new value (checked against the real before/after values).
+    function permsDefault() {
+      let d = request.resource.data;
+      return onlyKeys(['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount','discount','noncash','lastAudit'])
+        && hasKeys(['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount'])
+        && d.cash == true && d.credit == false && d.customersEdit == false && d.customersView == false
+        && d.payments == false && d.profits == false && d.reports == false && d.closeAccount == false
+        && (!('discount' in d) || d.discount == false) && (!('noncash' in d) || d.noncash == false);
+    }
+    function validPermChange(s, p) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let au = getAfter(auditPath(s, d.lastAudit)).data;
+      let k = au.detail.perm;
+      return 'lastAudit' in d && safeId(d.lastAudit) && d.lastAudit != b.get('lastAudit', '')
+        && !exists(auditPath(s, d.lastAudit))
+        && existsAfter(auditPath(s, d.lastAudit))
+        && au.kind == 'perm-change' && au.target == p && au.uid == request.auth.uid
+        && k in permNames()
+        && d.diff(b).affectedKeys().hasOnly([k, 'lastAudit'])
+        && d[k] is bool && d[k] != b.get(k, false)
+        && au.detail.from == b.get(k, false) && au.detail.to == d[k]
+        && get(memberPath(s, p)).data.role == 'cashier';
+    }
+
+    // Customers: name/phone/note (customersEdit), credit switch (manager only), closing (closeAccount, balance must be 0).
+    function validCustomerBody() {
+      let d = request.resource.data;
+      return validText(d.name, 100)
+        && (!('phone' in d) || (d.phone is string && d.phone.size() <= 30))
+        && (!('note' in d)  || (d.note is string && d.note.size() <= 200))
+        && d.creditEnabled is bool && d.closed is bool
+        && d.updatedAt == request.time;
+    }
+    function customerCreate(s, c) {
+      let d = request.resource.data;
+      return onlyKeys(['name','phone','note','creditEnabled','closed','updatedAt','createdAt'])
+        && hasKeys(['name','creditEnabled','closed','updatedAt','createdAt'])
+        && validCustomerBody() && d.createdAt == request.time && d.closed == false
+        && (isManager(s) || (can(s, 'customersEdit') && d.creditEnabled == false))
+        && existsAfter(accountPath(s, c)) && getAfter(accountPath(s, c)).data.balance == 0;
+    }
+    function customerUpdate(s, c) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let ch = d.diff(b).affectedKeys();
+      return validCustomerBody() && d.createdAt == b.createdAt
+        && ((ch.hasOnly(['name','phone','note','updatedAt']) && can(s, 'customersEdit'))
+            || (isManager(s) && ch.hasOnly(['creditEnabled','updatedAt']))
+            || (d.closed == true && b.closed == false && ch.hasOnly(['closed','updatedAt']) && can(s, 'closeAccount')
+                && get(accountPath(s, c)).data.balance == 0)
+            || (isManager(s) && d.closed == false && b.closed == true && ch.hasOnly(['closed','updatedAt'])));
+    }
+    function customerReadable(s) {
+      return isManager(s) || can(s, 'customersView') || can(s, 'customersEdit') || can(s, 'credit') || can(s, 'payments');
+    }
+
+    // The debt balance changes ONLY together with a ledger entry created in the same batch (see validLedger).
+    function accountCreate(s, c) {
+      let d = request.resource.data;
+      return onlyKeys(['balance']) && hasKeys(['balance']) && d.balance == 0
+        && (isManager(s) || can(s, 'customersEdit'))
+        && !exists(customerPath(s, c)) && existsAfter(customerPath(s, c));
+    }
+    function accountUpdate(s, c) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let e = getAfter(ledgerPath(s, d.lastEntry)).data;
+      return d.diff(b).affectedKeys().hasOnly(['balance','lastEntry'])
+        && d.balance is number && d.balance >= 0
+        && 'lastEntry' in d && safeId(d.lastEntry) && d.lastEntry != b.get('lastEntry', '')
+        && !exists(ledgerPath(s, d.lastEntry))
+        && existsAfter(ledgerPath(s, d.lastEntry))
+        && e.cid == c
+        && math.abs((d.balance - b.balance) - ((e.type == 'credit' || e.type == 'opening') ? e.amount : -e.amount)) < 0.005;
+    }
+    // Immutable ledger. credit = created with a credit sale (its total); payment = created with a payment doc.
+    function validLedger(s, id) {
+      let d = request.resource.data;
+      return onlyKeys(['cid','type','amount','ref','by','uid','t'])
+        && hasKeys(['cid','type','amount','ref','by','uid','t'])
+        && safeId(d.cid) && safeId(d.ref)
+        && d.amount is number && d.amount > 0
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && existsAfter(accountPath(s, d.cid))
+        && getAfter(accountPath(s, d.cid)).data.lastEntry == id
+        && ((d.type == 'credit' && id == 'c_' + d.ref && can(s, 'credit')
+              && existsAfter(salePath(s, d.ref))
+              && getAfter(salePath(s, d.ref)).data.pay == 'credit'
+              && getAfter(salePath(s, d.ref)).data.cid == d.cid
+              && getAfter(salePath(s, d.ref)).data.uid == request.auth.uid
+              && math.abs(getAfter(salePath(s, d.ref)).data.total - d.amount) < 0.005
+              && get(customerPath(s, d.cid)).data.creditEnabled == true
+              && get(customerPath(s, d.cid)).data.closed == false)
+            || (d.type == 'payment' && id == 'p_' + d.ref && can(s, 'payments')
+              && existsAfter(paymentPath(s, d.ref))
+              && getAfter(paymentPath(s, d.ref)).data.cid == d.cid
+              && getAfter(paymentPath(s, d.ref)).data.uid == request.auth.uid
+              && getAfter(paymentPath(s, d.ref)).data.amount == d.amount)
+            // Opening balance (a customer's debt from before the app): manager only, ONCE per customer (id o_<cid>),
+            // never on a closed account, and never together with the customer's creation (account must already exist).
+            || (d.type == 'opening' && id == 'o_' + d.cid && d.ref == d.cid && isManager(s)
+              && getAfter(customerPath(s, d.cid)).data.closed == false)
+            || (d.type == 'return' && id == 'r_' + d.ref && isManager(s)
+              && existsAfter(returnPath(s, d.ref))
+              && getAfter(returnPath(s, d.ref)).data.uid == request.auth.uid
+              && getAfter(returnPath(s, d.ref)).data.debtCredit == d.amount
+              && get(salePath(s, getAfter(returnPath(s, d.ref)).data.saleId)).data.cid == d.cid));
+    }
+    // A cashier collects only inside an open shift; CASH collections move the shift counter in the same batch.
+    function validPayment(s, id) {
+      let d = request.resource.data;
+      let member = get(memberPath(s, request.auth.uid)).data;
+      return onlyKeys(['cid','amount','note','by','uid','t','method','shiftId'])
+        && hasKeys(['cid','amount','by','uid','t','method'])
+        && d.method in ['cash','other']
+        && (member.role == 'manager' ? !('shiftId' in d)
+            : (member.activeShiftId == d.shiftId
+               && (d.method != 'cash' || getAfter(shiftPath(s, d.shiftId)).data.lastIn == id)))
+        && safeId(d.cid) && d.amount is number && d.amount > 0 && d.amount < 100000000
+        && (!('note' in d) || (d.note is string && d.note.size() <= 200))
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && can(s, 'payments')
+        && existsAfter(ledgerPath(s, 'p_' + id))
+        && getAfter(ledgerPath(s, 'p_' + id)).data.cid == d.cid;
+    }
+
+    // ====================== products / sales / stock / returns / audit ======================
+    // LIMITS OF RULES-ONLY ENFORCEMENT (free plan, no Cloud Functions):
+    //  * rules have no loops, so an invoice is capped at 6 lines (slots 0..5 are checked explicitly);
+    //  * every request may make only a few document-access calls (10 per operation, 20 per batch),
+    //    which is the other reason for the cap. The tests include the boundary (6 ok / 7 refused).
+
+    // ids that get concatenated into document paths must be plain strings without '/'
+    function safeId(x) { return x is string && x.size() > 0 && x.size() <= 100 && !x.matches('.*/.*'); }
+
+    // Multi-unit products: qty is ALWAYS stored in the base unit (an int). units = up to 3 extra units, each
+    // {name, f (base pieces per unit, int 2..100000), code (optional barcode of that pack)}. Sales stay in base
+    // pieces at the base price (a carton sale = f pieces), so the sale / stock rules are untouched.
+    function unitOk(u, i) {
+      return i >= u.size()
+        || (u[i] is map && u[i].keys().hasOnly(['name','f','code']) && u[i].keys().hasAll(['name','f'])
+            && validText(u[i].name, 20) && u[i].f is int && u[i].f >= 2 && u[i].f <= 100000
+            && (!('code' in u[i]) || (u[i].code is string && u[i].code.size() <= 64)));
+    }
+    function validUnits(u) { return u is list && u.size() <= 3 && unitOk(u, 0) && unitOk(u, 1) && unitOk(u, 2); }
+
+    // Product docs are cashier-readable: NO cost/profit key may ever exist here.
+    function validProduct() {
+      let d = request.resource.data;
+      return onlyKeys(['name','code','price','qty','active','updatedAt','lastSale','lastLine','lastAudit','lastReturn','unit','units'])
+        && hasKeys(['name','price','qty'])
+        && validText(d.name, 100)
+        && d.price is number && d.price >= 0
+        && d.qty is int && d.qty >= 0
+        && (!('code' in d)       || (d.code is string && d.code.size() <= 64))
+        && (!('active' in d)     || d.active is bool)
+        && (!('unit' in d)       || validText(d.unit, 20))
+        && (!('units' in d)      || validUnits(d.units))
+        && (!('updatedAt' in d)  || d.updatedAt is timestamp)
+        && (!('lastSale' in d)   || safeId(d.lastSale))
+        && (!('lastLine' in d)   || (d.lastLine is int && d.lastLine >= 0 && d.lastLine < 6))
+        && (!('lastAudit' in d)  || safeId(d.lastAudit))
+        && (!('lastReturn' in d) || safeId(d.lastReturn));
+    }
+
+    // ---- sale lines (explicit slots 0..5) ----
+    // Rules are limited to 1000 evaluated expressions per request, so this block is deliberately lean.
+    // p and q need no type checks here: a line only exists if a product update in the same batch points at it,
+    // and saleDecrement() forces  line.pid == product id, line.q == real decrement, line.p == the product's price.
+    // The total check below multiplies p*q, so a non-numeric p/q is an evaluation error => denied.
+    function slotOk(s, sid, it, i) {
+      let x = it[i];
+      let pr = getAfter(productPath(s, x.pid)).data;
+      return x.keys().hasOnly(['pid','n','p','q']) && x.size() == 4
+        && x.n is string && x.n.size() <= 100
+        && pr.lastSale == sid && pr.lastLine == i;
+    }
+    function slotAmt(it, i) { return i < it.size() ? it[i].p * it[i].q : 0; }
+
+    // Sales carry NO cost. total is VERIFIED against the lines; prices are verified by the stock decrement
+    // (it must equal the product's current price). Immutable once written.
+    // cheap permission check for the hot sale path (the member doc is already loaded): the 1000-expression budget is tight
+    function canM(member, s, k) { return member.role == 'manager' || get(permPath(s, request.auth.uid)).data.get(k, false) == true; }
+    function validSale(s, sid) {
+      let d = request.resource.data;
+      let it = d.items;
+      let member = get(memberPath(s, request.auth.uid)).data;
+      return onlyKeys(['t','uid','by','items','n','total','pay','cid','shiftId','disc','payRef'])
+        && hasKeys(['t','uid','by','items','n','total','pay'])
+        && ((d.pay == 'cash' && !('cid' in d) && !('payRef' in d) && can(s, 'cash'))
+            // card / bank transfer: no drawer cash, needs the separate 'noncash' permission and a reference number
+            || (d.pay in ['card','transfer'] && !('cid' in d) && validText(d.get('payRef', ''), 40) && canM(member, s, 'noncash'))
+            || (d.pay == 'credit' && !('payRef' in d) && safeId(d.cid) && can(s, 'credit') && existsAfter(ledgerPath(s, 'c_' + sid))))
+        // invoice discount: needs the 'discount' permission; total is verified AFTER the discount and stays > 0
+        && (!('disc' in d) || (d.disc is number && d.disc > 0 && d.total > 0 && canM(member, s, 'discount')))
+        && (member.role == 'manager' || member.activeShiftId == d.shiftId)
+        && (member.role == 'manager' || d.pay != 'cash' || getAfter(shiftPath(s, d.shiftId)).data.lastSale == sid)
+        && d.t == request.time
+        && d.uid == request.auth.uid
+        && d.by == member.displayName
+        && it is list && it.size() >= 1 && it.size() <= 6 && d.n == it.size()
+        && (it.size() <= 0 || slotOk(s, sid, it, 0)) && (it.size() <= 1 || slotOk(s, sid, it, 1))
+        && (it.size() <= 2 || slotOk(s, sid, it, 2)) && (it.size() <= 3 || slotOk(s, sid, it, 3))
+        && (it.size() <= 4 || slotOk(s, sid, it, 4)) && (it.size() <= 5 || slotOk(s, sid, it, 5))
+        && d.total is number
+        && math.abs(d.total - (slotAmt(it,0) + slotAmt(it,1) + slotAmt(it,2) + slotAmt(it,3) + slotAmt(it,4) + slotAmt(it,5) - d.get('disc', 0))) < 0.005;
+    }
+
+    // A cashier may change ONLY qty (downwards), lastSale and lastLine, and only inside the same batch that
+    // creates (a) the sale doc whose line #lastLine is this product with the exact quantity and the CURRENT
+    // price, and (b) the stock-movement doc for it. A sale id that already exists can never be reused.
+    function saleDecrement(s, p) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let sale = getAfter(salePath(s, d.lastSale)).data;
+      return 'lastSale' in d
+        && d.diff(b).affectedKeys().hasOnly(['qty','lastSale','lastLine'])
+        && d.lastSale != b.get('lastSale', '')
+        && d.qty is int && d.qty >= 0 && d.qty < b.qty
+        && d.lastSale is string && d.lastLine is int && d.lastLine >= 0 && d.lastLine < 6
+        && !exists(salePath(s, d.lastSale))
+        && existsAfter(salePath(s, d.lastSale))
+        && sale.uid == request.auth.uid
+        && sale.items[d.lastLine].pid == p
+        && sale.items[d.lastLine].q == b.qty - d.qty
+        && sale.items[d.lastLine].p == b.price
+        && existsAfter(movePath(s, d.lastSale + '_' + p))
+        && getAfter(movePath(s, d.lastSale + '_' + p)).data.reason == 'sale'
+        && getAfter(movePath(s, d.lastSale + '_' + p)).data.delta == -sale.items[d.lastLine].q;
+    }
+
+    // Manager edits (name, code, price, active, manual stock changes) always need a fresh, unused audit doc.
+    // A qty change additionally needs a stock-movement doc with the exact delta.
+    function managerProductEdit(s, p) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let au = getAfter(auditPath(s, d.lastAudit)).data;
+      return validProduct()
+        && d.diff(b).affectedKeys().hasOnly(['name','code','price','qty','active','updatedAt','lastAudit','unit','units'])
+        && 'lastAudit' in d && d.lastAudit != b.get('lastAudit', '')
+        && !exists(auditPath(s, d.lastAudit))
+        && existsAfter(auditPath(s, d.lastAudit))
+        && au.uid == request.auth.uid && au.target == p
+        && au.kind in ['product-edit', 'stock-adjust']
+        && (d.qty == b.qty
+            || (au.kind == 'stock-adjust'
+                && existsAfter(movePath(s, d.lastAudit + '_' + p))
+                && getAfter(movePath(s, d.lastAudit + '_' + p)).data.delta == d.qty - b.qty));
+    }
+    function managerProductCreate(s, p) {
+      let d = request.resource.data;
+      let au = getAfter(auditPath(s, d.lastAudit)).data;
+      return validProduct()
+        && !('lastSale' in d) && !('lastLine' in d) && !('lastReturn' in d)
+        && 'lastAudit' in d
+        && !exists(auditPath(s, d.lastAudit))
+        && existsAfter(auditPath(s, d.lastAudit))
+        && au.uid == request.auth.uid && au.target == p && au.kind == 'product-create'
+        && (d.qty == 0
+            || (existsAfter(movePath(s, d.lastAudit + '_' + p))
+                && getAfter(movePath(s, d.lastAudit + '_' + p)).data.delta == d.qty
+                && getAfter(movePath(s, d.lastAudit + '_' + p)).data.reason == 'initial'));
+    }
+    function managerProductDelete(s, p) {
+      return !exists(auditPath(s, 'del_' + p))
+        && existsAfter(auditPath(s, 'del_' + p))
+        && getAfter(auditPath(s, 'del_' + p)).data.kind == 'product-delete'
+        && getAfter(auditPath(s, 'del_' + p)).data.target == p
+        && getAfter(auditPath(s, 'del_' + p)).data.uid == request.auth.uid;
+    }
+
+    // Return: stock goes back UP only with a matching return doc (manager only), which is itself capped by the
+    // per-sale-line cumulative counter (saleReturns).
+    function returnIncrement(s, p) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let ret = getAfter(returnPath(s, d.lastReturn)).data;
+      return 'lastReturn' in d
+        && d.diff(b).affectedKeys().hasOnly(['qty','lastReturn'])
+        && d.lastReturn != b.get('lastReturn', '')
+        && d.qty is int
+        && !exists(returnPath(s, d.lastReturn))
+        && existsAfter(returnPath(s, d.lastReturn))
+        && ret.pid == p
+        && d.qty - b.qty == ret.q
+        && existsAfter(movePath(s, d.lastReturn + '_' + p))
+        && getAfter(movePath(s, d.lastReturn + '_' + p)).data.reason == 'return'
+        && getAfter(movePath(s, d.lastReturn + '_' + p)).data.delta == ret.q;
+    }
+
+    // Return of goods sold on CREDIT first reduces the customer's debt (never below zero; ledger type 'return',
+    // id r_<returnId> => cannot be applied twice); whatever the debt cannot absorb is a cash refund.
+    function returnDebtOk(s, r, sale) {
+      let d = request.resource.data;
+      let bal = get(accountPath(s, sale.cid)).data.balance;
+      return math.abs(d.debtCredit - (d.amount <= bal ? d.amount : bal)) < 0.005
+        && (d.debtCredit == 0
+            || (existsAfter(ledgerPath(s, 'r_' + r))
+                && getAfter(ledgerPath(s, 'r_' + r)).data.amount == d.debtCredit
+                && getAfter(ledgerPath(s, 'r_' + r)).data.cid == sale.cid));
+    }
+    function validReturn(s, r) {
+      let d = request.resource.data;
+      let sale = get(salePath(s, d.saleId)).data;
+      return onlyKeys(['saleId','pid','line','q','amount','reason','by','uid','t','debtCredit','cashRefund','shiftId'])
+        && hasKeys(['saleId','pid','line','q','amount','reason','by','uid','t','debtCredit','cashRefund'])
+        && d.debtCredit is number && d.cashRefund is number && d.debtCredit >= 0 && d.cashRefund >= 0
+        && math.abs(d.debtCredit + d.cashRefund - d.amount) < 0.005
+        && (sale.get('pay', 'cash') == 'credit' ? returnDebtOk(s, r, sale) : d.debtCredit == 0)
+        && (!('shiftId' in d) || (safeId(d.shiftId) && d.cashRefund > 0
+                                  && getAfter(shiftPath(s, d.shiftId)).data.lastRefund == r))
+        && safeId(d.saleId) && safeId(d.pid) && d.line is int && d.line >= 0 && d.line < 500
+        && d.q is int && d.q > 0 && validText(d.reason, 200)
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && sale.items[d.line].pid == d.pid && d.q <= sale.items[d.line].q
+        && d.amount is number
+        // a discounted invoice refunds each line pro rata (what the customer really paid)
+        && (sale.get('disc', 0) == 0
+            ? math.abs(d.amount - d.q * sale.items[d.line].p) < 0.005
+            : math.abs(d.amount - d.q * sale.items[d.line].p * sale.total / (sale.total + sale.disc)) < 0.01)
+        && existsAfter(srPath(s, d.saleId + '_' + d.pid))
+        && getAfter(srPath(s, d.saleId + '_' + d.pid)).data.lastReturn == r
+        && existsAfter(auditPath(s, r))
+        && getAfter(auditPath(s, r)).data.kind == 'return';
+    }
+    function validSaleReturns(s, id) {
+      let d = request.resource.data;
+      let prev = resource == null ? 0 : resource.data.q;
+      let ret = getAfter(returnPath(s, d.lastReturn)).data;
+      let sale = get(salePath(s, d.saleId)).data;
+      return onlyKeys(['saleId','pid','line','q','lastReturn'])
+        && hasKeys(['saleId','pid','line','q','lastReturn'])
+        && d.saleId is string && d.pid is string && d.line is int && d.line >= 0 && d.line < 500
+        && id == d.saleId + '_' + d.pid
+        && (resource == null || (resource.data.line == d.line && resource.data.saleId == d.saleId && resource.data.pid == d.pid))
+        && d.q is int && d.q > 0 && d.lastReturn is string
+        && !exists(returnPath(s, d.lastReturn))
+        && existsAfter(returnPath(s, d.lastReturn))
+        && ret.saleId == d.saleId && ret.pid == d.pid && ret.line == d.line
+        && d.q - prev == ret.q
+        && sale.items[d.line].pid == d.pid
+        && d.q <= sale.items[d.line].q;
+    }
+
+    // Stock movements: append-only ledger (who, when, why, how much). The id is <ref>_<pid>.
+    function validMove(s, m) {
+      let d = request.resource.data;
+      return onlyKeys(['pid','name','delta','reason','ref','line','by','uid','t'])
+        && hasKeys(['pid','name','delta','reason','ref','by','uid','t'])
+        && d.pid is string && validText(d.name, 100) && d.ref is string
+        && d.delta is int && d.delta != 0
+        && m == d.ref + '_' + d.pid
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && ((d.reason == 'sale' && d.delta < 0 && d.line is int && d.line >= 0 && d.line < 6
+              && existsAfter(salePath(s, d.ref))
+              && getAfter(salePath(s, d.ref)).data.uid == request.auth.uid
+              && getAfter(salePath(s, d.ref)).data.items[d.line].pid == d.pid
+              && d.delta == -getAfter(salePath(s, d.ref)).data.items[d.line].q)
+            || (d.reason == 'return' && isManager(s) && d.delta > 0
+              && existsAfter(returnPath(s, d.ref))
+              && getAfter(returnPath(s, d.ref)).data.pid == d.pid
+              && d.delta == getAfter(returnPath(s, d.ref)).data.q)
+            || (d.reason in ['initial','restock','adjust','damage','correction'] && isManager(s)
+              && existsAfter(auditPath(s, d.ref))
+              && getAfter(auditPath(s, d.ref)).data.target == d.pid));
+    }
+
+    // Audit log: manager-only, append-only, server time, real identity.
+    function validAudit(s) {
+      let d = request.resource.data;
+      return onlyKeys(['kind','target','detail','by','uid','t'])
+        && hasKeys(['kind','target','detail','by','uid','t'])
+        && d.kind in ['product-create','product-edit','product-delete','stock-adjust','return','member-create','member-update','perm-change','shift-force-close']
+        && d.target is string && d.target.size() > 0
+        && d.detail is map && d.detail.size() <= 20
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s);
+    }
+
+    // Manager-only cost HISTORY: append-only entries (never updated, never deleted - even when the product is
+    // deleted, so past profit stays computable). Each entry needs a fresh audit doc for that product.
+    function validCostEntry(s, h) {
+      let d = request.resource.data;
+      let au = getAfter(auditPath(s, d.lastAudit)).data;
+      return onlyKeys(['pid','cost','lastAudit','by','uid','t'])
+        && hasKeys(['pid','cost','lastAudit','by','uid','t'])
+        && safeId(d.pid) && safeId(d.lastAudit)
+        && d.cost is number && d.cost >= 0 && d.cost < 1000000
+        && h == d.lastAudit + '_' + d.pid
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && !exists(auditPath(s, d.lastAudit))
+        && existsAfter(auditPath(s, d.lastAudit))
+        && au.uid == request.auth.uid && au.target == d.pid
+        && au.kind in ['product-create', 'product-edit', 'stock-adjust'];
+    }
+
+    // ======================= accounting add-ons (manager only, immutable, additive) =======================
+    // Currency: YER is the base. A foreign amount stores the exchange rate USED AT THE TIME (YER per 1 unit) and the
+    // YER equivalent, so history never changes when today's rate changes.
+    function validMoney(d) {
+      return d.amount is number && d.amount > 0 && d.amount < 100000000
+        && d.cur in ['YER','SAR','USD']
+        && d.rate is number && d.rate > 0 && d.rate < 100000
+        && (d.cur != 'YER' || d.rate == 1)
+        && d.yer is number && math.abs(d.yer - d.amount * d.rate) < 0.01;
+    }
+    // Exchange-rate history: append-only.
+    function validRate(s) {
+      let d = request.resource.data;
+      return onlyKeys(['cur','rate','by','uid','t']) && hasKeys(['cur','rate','by','uid','t'])
+        && d.cur in ['SAR','USD'] && d.rate is number && d.rate > 0 && d.rate < 100000
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s);
+    }
+    // Expenses / deposits / withdrawals. Never edited or deleted: a mistake is cancelled by a 'void' entry
+    // (id v_<original>) that mirrors the original, so the trail stays complete.
+    function validCashMove(s, id) {
+      let d = request.resource.data;
+      return onlyKeys(['kind','amount','cur','rate','yer','cat','note','ref','by','uid','t'])
+        && hasKeys(['kind','amount','cur','rate','yer','by','uid','t'])
+        && d.kind in ['expense','deposit','withdraw','void']
+        && validMoney(d)
+        && (!('cat' in d)  || (d.cat is string && d.cat.size() <= 40))
+        && (!('note' in d) || (d.note is string && d.note.size() <= 200))
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && (d.kind == 'void'
+            ? (safeId(d.ref) && id == 'v_' + d.ref
+               && get(cashMovePath(s, d.ref)).data.kind != 'void'
+               && get(cashMovePath(s, d.ref)).data.yer == d.yer
+               && get(cashMovePath(s, d.ref)).data.cur == d.cur
+               && get(cashMovePath(s, d.ref)).data.amount == d.amount)
+            : (!('ref' in d) && !id.matches('v_.*')));
+    }
+    // Suppliers (we OWE them): the same atomic account + immutable ledger pattern as customers.
+    function validSupplierBody() {
+      let d = request.resource.data;
+      return validText(d.name, 100)
+        && (!('phone' in d) || (d.phone is string && d.phone.size() <= 30))
+        && (!('note' in d)  || (d.note is string && d.note.size() <= 200))
+        && d.closed is bool && d.updatedAt == request.time;
+    }
+    function supplierCreate(s, c) {
+      let d = request.resource.data;
+      return onlyKeys(['name','phone','note','closed','updatedAt','createdAt'])
+        && hasKeys(['name','closed','updatedAt','createdAt'])
+        && validSupplierBody() && d.createdAt == request.time && d.closed == false
+        && existsAfter(supplierAccountPath(s, c)) && getAfter(supplierAccountPath(s, c)).data.balance == 0;
+    }
+    function supplierUpdate(s, c) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let ch = d.diff(b).affectedKeys();
+      return validSupplierBody() && d.createdAt == b.createdAt
+        && (ch.hasOnly(['name','phone','note','updatedAt'])
+            || (d.closed == true && b.closed == false && ch.hasOnly(['closed','updatedAt'])
+                && get(supplierAccountPath(s, c)).data.balance == 0)
+            || (d.closed == false && b.closed == true && ch.hasOnly(['closed','updatedAt'])));
+    }
+    function supplierAccountCreate(s, c) {
+      let d = request.resource.data;
+      return onlyKeys(['balance']) && hasKeys(['balance']) && d.balance == 0
+        && !exists(supplierPath(s, c)) && existsAfter(supplierPath(s, c));
+    }
+    function supplierAccountUpdate(s, c) {
+      let d = request.resource.data;
+      let b = resource.data;
+      let e = getAfter(supplierLedgerPath(s, d.lastEntry)).data;
+      return d.diff(b).affectedKeys().hasOnly(['balance','lastEntry'])
+        && d.balance is number && d.balance >= 0
+        && 'lastEntry' in d && safeId(d.lastEntry) && d.lastEntry != b.get('lastEntry', '')
+        && !exists(supplierLedgerPath(s, d.lastEntry))
+        && existsAfter(supplierLedgerPath(s, d.lastEntry))
+        && e.sid == c
+        && math.abs((d.balance - b.balance) - (e.type == 'purchase' ? e.yer : -e.yer)) < 0.005;
+    }
+    function validSupplierLedger(s, id) {
+      let d = request.resource.data;
+      return onlyKeys(['sid','type','amount','cur','rate','yer','inv','note','by','uid','t'])
+        && hasKeys(['sid','type','amount','cur','rate','yer','by','uid','t'])
+        && safeId(d.sid) && d.type in ['purchase','payment']
+        && validMoney(d)
+        && (!('inv' in d)  || (d.inv is string && d.inv.size() <= 40))
+        && (!('note' in d) || (d.note is string && d.note.size() <= 200))
+        && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
+        && existsAfter(supplierAccountPath(s, d.sid))
+        && getAfter(supplierAccountPath(s, d.sid)).data.lastEntry == id
+        && (d.type == 'payment' || get(supplierPath(s, d.sid)).data.closed == false);
+    }
+
+    // One-time migration window: opened by hand in the console (platform/migration).
+    function migrationOpen(s) {
+      return isSuperAdmin()
+        && exists(migrationPath())
+        && get(migrationPath()).data.enabled == true
+        && get(migrationPath()).data.shopId == s;
+    }
+
+    // ======================= platform =======================
+    match /admins/{a} {
+      allow get: if signedIn() && request.auth.uid == a;     // lets the app detect "I am super admin"
+      allow list, create, update, delete: if false;          // console only
+    }
+    match /platform/{docId} {
+      allow get: if isSuperAdmin();
+      allow list, create, update, delete: if false;          // console only
+    }
+
+    // ======================= shops =======================
+    match /shops/{s} {
+      allow get: if isSuperAdmin() || hasMembershipDoc(s);
+      allow list: if isSuperAdmin();        // super admin's shop directory
+      allow create: if isSuperAdmin() && validShopId(s)
+        && onlyKeys(['name','active','createdAt','createdBy'])
+        && hasKeys(['name','active','createdAt','createdBy'])
+        && validText(request.resource.data.name, 80)
+        && request.resource.data.active == true
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update: if isSuperAdmin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name','active'])
+        && validText(request.resource.data.name, 80)
+        && request.resource.data.active is bool;
+      allow delete: if false;
+
+      // ---------- members ----------
+      match /members/{m} {
+        allow get: if isSuperAdmin() || (signedIn() && request.auth.uid == m) || isManager(s);
+        allow list: if isSuperAdmin() || isManager(s);
+        allow create: if (isSuperAdmin() && validNewMember(s, 'manager'))
+                      || (isManager(s)   && validNewMember(s, 'cashier') && memberAudit(s, m, 'member-create')
+                          && existsAfter(permPath(s, m)));
+        allow update: if (isSuperAdmin() && superAdminEditsMember())
+                      || (isManager(s)   && managerEditsCashier(s, m))
+                      || (isManager(s)   && managerClearsShiftPointer(s, m))
+                      || selfClearsMustChange(m)
+                      || selfShiftPointer(s, m);
+        allow delete: if false;   // deactivate instead (active=false)
+      }
+
+      // ---------- products (no cost fields allowed) ----------
+      match /products/{p} {
+        allow read: if isActiveMember(s);
+        allow create: if isManager(s) && managerProductCreate(s, p);
+        allow update: if (isManager(s) && managerProductEdit(s, p))
+                      || (isManager(s) && returnIncrement(s, p))
+                      || (isActiveMember(s) && saleDecrement(s, p));
+        allow delete: if isManager(s) && managerProductDelete(s, p);
+      }
+
+      // ---------- manager-only financial data ----------
+      match /costHistory/{h} {
+        allow read: if isActiveMember(s) && can(s, 'profits');
+        allow create: if isManager(s) && validCostEntry(s, h);
+        allow update, delete: if false;
+      }
+      match /saleCosts/{id}  { allow read: if isActiveMember(s) && can(s, 'profits'); allow write: if false; }
+      // ---------- per-cashier permissions ----------
+      match /perms/{p} {
+        allow get: if isManager(s) || (hasMembershipDoc(s) && request.auth.uid == p);
+        allow list: if isManager(s);
+        allow create: if isManager(s) && permsDefault()
+                      && existsAfter(memberPath(s, p)) && getAfter(memberPath(s, p)).data.role == 'cashier'
+                      && !exists(permPath(s, p));
+        allow update: if isManager(s) && validPermChange(s, p);
+        allow delete: if false;
+      }
+
+      // ---------- customers, debts, payments (all gated by perms) ----------
+      match /customers/{c} {
+        allow read: if isActiveMember(s) && customerReadable(s);
+        allow create: if isActiveMember(s) && customerCreate(s, c);
+        allow update: if isActiveMember(s) && customerUpdate(s, c);
+        allow delete: if false;
+      }
+      match /customerAccounts/{c} {
+        allow read: if isActiveMember(s) && can(s, 'customersView');
+        allow create: if isActiveMember(s) && accountCreate(s, c);
+        allow update: if isActiveMember(s) && accountUpdate(s, c);
+        allow delete: if false;
+      }
+      match /ledger/{id} {
+        allow read: if isActiveMember(s) && (can(s, 'customersView') || can(s, 'reports'));
+        allow create: if isActiveMember(s) && validLedger(s, id);
+        allow update, delete: if false;
+      }
+      match /payments/{id} {
+        allow read: if isActiveMember(s) && (can(s, 'customersView') || can(s, 'reports'));
+        allow create: if isActiveMember(s) && validPayment(s, id);
+        allow update, delete: if false;
+      }
+
+      // ---------- cashier shifts ----------
+      match /shifts/{id} {
+        allow get, list: if isManager(s) || (isActiveMember(s) && resource.data.uid == request.auth.uid);
+        allow create: if isActiveMember(s) && !isManager(s)
+          && request.resource.data.keys().hasOnly(['uid','by','openingCash','cashSales','status','openedAt','v'])
+          && request.resource.data.keys().hasAll(['uid','by','openingCash','cashSales','status','openedAt','v'])
+          && request.resource.data.v == 2
+          && request.resource.data.uid == request.auth.uid && request.resource.data.by == myName(s)
+          && request.resource.data.openingCash is number && request.resource.data.openingCash >= 0
+          && request.resource.data.cashSales == 0 && request.resource.data.status == 'open'
+          && request.resource.data.openedAt == request.time
+          && getAfter(memberPath(s, request.auth.uid)).data.activeShiftId == id;
+        // (1) cash accrual: ONLY together with the cash sale that created it, delta == that sale's verified total
+        // (2) close: expected cash is derived from the SERVER-kept counter, never from a client-supplied total
+        //     (shifts opened before v2 have no counter: they keep the old close rule and can no longer be created)
+        allow update: if isActiveMember(s) && resource.data.status == 'open'
+          && ((!isManager(s) && resource.data.uid == request.auth.uid
+                && get(memberPath(s, request.auth.uid)).data.activeShiftId == id
+                && (shiftAccrue(s, id) || shiftCollect(s, id) || shiftClose(s)))
+              || (isManager(s) && (shiftRefund(s, id) || shiftForceClose(s, id))));
+        allow delete: if false;
+      }
+      // ---------- sales (immutable; total verified; cashier sees only their own) ----------
+      match /sales/{id} {
+        allow get, list: if isManager(s)
+                         || (isActiveMember(s) && (resource.data.uid == request.auth.uid || can(s, 'reports')));
+        allow create: if isActiveMember(s) && validSale(s, id);
+        allow update, delete: if false;
+      }
+
+      // ---------- stock ledger, returns, audit (manager-readable only) ----------
+      match /stockMoves/{m} {
+        allow read: if isManager(s);
+        allow create: if isActiveMember(s) && validMove(s, m);
+        allow update, delete: if false;
+      }
+      match /returns/{r} {
+        allow read: if isActiveMember(s) && can(s, 'reports');
+        allow create: if isManager(s) && validReturn(s, r);
+        allow update, delete: if false;
+      }
+      match /saleReturns/{id} {
+        allow read: if isManager(s);
+        allow create, update: if isManager(s) && validSaleReturns(s, id);
+        allow delete: if false;
+      }
+      match /audit/{a} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && validAudit(s);
+        allow update, delete: if false;
+      }
+
+      // ---------- accounting add-ons: manager only ----------
+      match /rates/{id} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && validRate(s);
+        allow update, delete: if false;
+      }
+      match /cashMoves/{id} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && validCashMove(s, id);
+        allow update, delete: if false;
+      }
+      match /suppliers/{c} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && supplierCreate(s, c);
+        allow update: if isManager(s) && supplierUpdate(s, c);
+        allow delete: if false;
+      }
+      match /supplierAccounts/{c} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && supplierAccountCreate(s, c);
+        allow update: if isManager(s) && supplierAccountUpdate(s, c);
+        allow delete: if false;
+      }
+      match /supplierLedger/{id} {
+        allow read: if isManager(s);
+        allow create: if isManager(s) && validSupplierLedger(s, id);
+        allow update, delete: if false;
+      }
+    }
+
+    // One-time migration writes (super admin only, only while platform/migration is open for that shop).
+    match /shops/{s}/{coll}/{id} {
+      allow create, update: if coll in ['products','costHistory','sales','saleCosts']
+                            && migrationOpen(s);
+    }
+
+    // Everything else: denied.
+    match /{document=**} { allow read, write: if false; }
+  }
+}

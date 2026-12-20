@@ -1,0 +1,122 @@
+name: firestore-rules-tests
+on: [push, pull_request]
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - run: npm install --no-audit --no-fund
+      - run: npm test
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:ui
+  # Static preview (GitHub Pages) — runs only after ALL tests pass, only for this branch.
+  # Uploads an explicit allow-list of static UI files (no tests, no rules, no migration, no config/secrets).
+  # It never touches Firebase. PREREQUISITE (repo admin, one time; GITHUB_TOKEN cannot do this itself):
+  #   Settings > Pages > Source = "GitHub Actions", and Settings > Environments > github-pages >
+  #   Deployment branches: add feature/sales-inventory.
+  preview:
+    needs: rules
+    continue-on-error: true   # a missing Pages setup must not turn the TEST result red
+    if: github.event_name == 'push' && github.ref == 'refs/heads/feature/sales-inventory'
+    runs-on: ubuntu-latest
+    permissions: { contents: read, pages: write, id-token: write }
+    environment: { name: github-pages, url: "${{ steps.d2.outputs.page_url || steps.d.outputs.page_url }}" }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Pages is enabled (clear message instead of a cryptic 403)
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/${{ github.repository }}/pages")
+          echo "pages API status: $code"
+          if [ "$code" != "200" ]; then echo "::error::GitHub Pages is not enabled for this repo. A repo admin must set Settings > Pages > Source = GitHub Actions (GITHUB_TOKEN cannot enable it)."; exit 1; fi
+      - name: Stage static files only
+        run: |
+          mkdir site
+          cp index.html manifest.json sw.js icon-192.png icon-512.png site/
+          ls -la site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with: { path: site }
+      # GitHub's Pages backend sometimes answers "Deployment failed, try again later" (seen on 53836dd and 94e65c2,
+      # while 4cb7e87 deployed fine from the very same workflow). Retry once in the same run: a manual re-run cannot
+      # work because it would upload a second "github-pages" artifact.
+      - id: d
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+      - name: Wait, then retry the Pages deployment once
+        if: steps.d.outcome == 'failure'
+        run: sleep 45
+      - id: d2
+        if: steps.d.outcome == 'failure'
+        uses: actions/deploy-pages@v4
+
+  # Publishes ONLY firestore.rules to the Firebase project, after ALL tests passed, only for this branch.
+  # Needs (set by the repo admin, never pasted in chat): secret FIREBASE_SERVICE_ACCOUNT_JSON (least privilege:
+  # Firebase Rules Admin) and optionally variable FIREBASE_PROJECT_ID (default grocery-multitenant).
+  # It deploys no data and no hosting (indexes: best effort, only when firestore.indexes.json changed), and verifies the live ruleset equals this commit's file.
+  deploy-rules:
+    needs: rules
+    continue-on-error: true   # a missing secret must not turn the TEST result red
+    if: github.event_name == 'push' && github.ref == 'refs/heads/feature/sales-inventory'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions: { contents: read }
+    env:
+      PROJECT: ${{ vars.FIREBASE_PROJECT_ID || 'grocery-multitenant' }}
+      SA_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: Require the service-account secret (clear message, no cryptic failure)
+        run: |
+          if [ -z "$SA_JSON" ]; then echo "::error::Secret FIREBASE_SERVICE_ACCOUNT_JSON is not set (Settings > Secrets and variables > Actions, or in Environment 'production'). Nothing was deployed."; exit 1; fi
+      - name: Write credentials to a private temp file
+        run: |
+          umask 077
+          printf '%s' "$SA_JSON" > "$RUNNER_TEMP/sa.json"
+          python3 -c "import json,os;d=json.load(open(os.environ['RUNNER_TEMP']+'/sa.json'));assert d.get('type')=='service_account';print('service account:',d['client_email'],'project:',d.get('project_id'))"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/sa.json" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+      - name: Did firestore.rules / firestore.indexes.json change in this push?
+        id: chg
+        env: { BEFORE: "${{ github.event.before }}" }
+        run: |
+          rc=true; ic=true
+          if [ -n "$BEFORE" ] && ! echo "$BEFORE" | grep -qE '^0+$' && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git diff --quiet "$BEFORE" "$GITHUB_SHA" -- firestore.rules && rc=false
+            git diff --quiet "$BEFORE" "$GITHUB_SHA" -- firestore.indexes.json && ic=false
+          fi
+          echo "rules=$rc" >> "$GITHUB_OUTPUT"; echo "indexes=$ic" >> "$GITHUB_OUTPUT"
+          echo "rules changed: $rc | indexes changed: $ic"
+      - name: Deploy Firestore rules only (skipped when the rules file did not change)
+        if: steps.chg.outputs.rules == 'true'
+        run: npx -y firebase-tools@13 deploy --only firestore:rules --project "$PROJECT" --non-interactive
+      - name: Deploy Firestore indexes (best effort, only when changed; never deletes indexes)
+        if: steps.chg.outputs.indexes == 'true'
+        continue-on-error: true
+        run: npx -y firebase-tools@13 deploy --only firestore:indexes --project "$PROJECT" --non-interactive
+      - name: Verify the LIVE ruleset equals firestore.rules of this commit
+        run: |
+          gcloud auth activate-service-account --key-file="$GOOGLE_APPLICATION_CREDENTIALS" --quiet
+          TOKEN=$(gcloud auth print-access-token)
+          REL=$(curl -sf -H "Authorization: Bearer $TOKEN" "https://firebaserules.googleapis.com/v1/projects/$PROJECT/releases/cloud.firestore")
+          NAME=$(python3 -c "import json,sys;print(json.loads(sys.argv[1])['rulesetName'])" "$REL")
+          UPD=$(python3 -c "import json,sys;print(json.loads(sys.argv[1]).get('updateTime'))" "$REL")
+          curl -sf -H "Authorization: Bearer $TOKEN" "https://firebaserules.googleapis.com/v1/$NAME" > "$RUNNER_TEMP/live.json"
+          python3 - <<'PY'
+          import json,os,sys
+          live=json.load(open(os.environ['RUNNER_TEMP']+'/live.json'))['source']['files'][0]['content']
+          local=open('firestore.rules',encoding='utf8').read()
+          n=lambda s:s.replace('\r\n','\n').strip()
+          if n(live)!=n(local): print('::error::live ruleset differs from firestore.rules'); sys.exit(1)
+          print('VERIFIED: live Firestore ruleset is identical to firestore.rules of commit',os.environ.get('GITHUB_SHA','')[:7])
+          PY
+          echo "release: $NAME updated: $UPD"
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/sa.json"
