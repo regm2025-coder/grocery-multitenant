@@ -88,3 +88,14 @@ Not done (needs a decision, see the report): multi-unit products, avg-cost, card
 ## M3: weighted-average cost
 
 Every restock of an existing product (add-product form, or «توريد بوحدة» with an optional unit cost) computes `avg = (oldQty*oldCost + inQty*inCost) / (oldQty+inQty)` (4 decimals; no previous stock or unknown cost -> incoming cost; quantity 0 = explicit cost correction) and appends a normal, immutable `costHistory` entry. Profit reports already use the cost in force at the sale time, so they now follow the moving average with **no rules change**. The audit entry stores `prevCost`, `qtyBefore`, `cost` (incoming) and `avgCost`. Stock corrections, returns and stocktake never change the average. Sales made before this change keep the cost that was in force then.
+
+## M4: payment methods, discounts, partial payment, invoice cancel
+
+- **Methods**: cash | card | transfer | credit. Card/transfer need the new `noncash` permission and a reference number (`payRef`, ≤40); they never touch the drawer (`cashSales` unchanged) and carry no customer.
+- **Discount** (`discount` permission): a fixed amount (or % converted to an amount on the device) stored as `disc` on the sale. Rules verify `total = sum(lines) - disc`, `disc > 0`, `total > 0`. The discount is split across the invoices of a split cart in proportion, remainder on the last.
+- **Reports**: line revenue is scaled by `total / (total + disc)`, so profit is on what was really charged. New line «حسب طريقة الدفع» with totals per method and total discounts; the sales CSV has discount + reference columns.
+- **Returns**: a discounted invoice refunds each line pro rata (`q x p x total/(total+disc)`, enforced by the rules, tolerance 0.01). Card/transfer invoices are refunded outside the drawer.
+- **Partial payment**: a credit sale for the full (discounted) total plus a separate cash payment linked to it (`after`). The payment is sent only after its invoice is recorded and is dropped if the invoice is refused, so a payment can never settle other debt by mistake.
+- **Cancel invoice** (manager): returns every remaining line, one return + audit entry per line with the reason «إلغاء فاتورة: …». Nothing is deleted; an interrupted cancel can be repeated and finishes the rest.
+- **Rules budget**: a six-line sale is close to Firestore's 1000-expression limit per request. The permission check on this path is the cheap `canM(member, …)`. Emulator tests pin the worst cases: six lines cash/credit/cash+discount/card(+discount) pass; **credit + discount is limited to four lines** (five passed in CI, six did not), so the client splits larger credit+discount invoices.
+- Tests: Emulator section L (rules), `tests/ui/pay-smoke.cjs` (device, fake Firebase, no rules).

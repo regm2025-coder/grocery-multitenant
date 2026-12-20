@@ -217,7 +217,7 @@ const seed = () => {
   await p.click('#out'); await login(p, 'shopa', 'mgra', 'mgrpass12');
   ok((await p.$$eval('#tabsbar button', b => b.map(x => x.textContent))).includes('الصلاحيات'), 'manager has the permissions tab');
   await p.click('#tabsbar button >> text=الصلاحيات'); await p.waitForTimeout(250);
-  ok((await p.$$('#plist .inv-card')).length >= 2 && (await p.$$('#plist input[data-k]')).length % 8 === 0, 'permissions page lists each cashier with 8 independent switches');
+  ok((await p.$$('#plist .inv-card')).length >= 2 && (await p.$$('#plist input[data-k]')).length % 10 === 0, 'permissions page lists each cashier with 10 independent switches');
   const card = p.locator('#plist .inv-card', { hasText: 'cas1' });
   await card.locator('input[data-k="credit"]').check(); await p.waitForTimeout(250);
   st = await store(p); ok(st.docs['shops/shopa/perms/casA1'].credit === true && st.docs['shops/shopa/perms/casNew'].credit === false, 'toggle changes ONLY that cashier / that permission');
