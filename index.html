@@ -414,6 +414,16 @@ function calcPQ(){PQ={};if(uid)pend().forEach(r=>(r.items||[]).forEach(l=>{PQ[l.
 // الفواتير الجديدة: items مصفوفة. الفواتير المرحَّلة قديمًا قد تكون خريطة {pid:{...}} فنوحّدها
 const linesOf=x=>Array.isArray(x.items)?x.items:Object.entries(x.items||{}).map(([pid,i])=>({pid,...i}));
 
+/* COST-BEGIN  متوسط التكلفة المرجّح: كل توريد يضيف قيد تكلفة جديدًا في سجل التكلفة (غير قابل للتعديل)، والربح يُحسب بالتكلفة السارية وقت البيع */
+const round4=n=>Math.round(n*10000)/10000;
+function avgCost(oldQty,oldCost,addQty,unitCost){
+  const q0=Math.max(0,Math.floor(Number(oldQty))||0),q1=Math.floor(Number(addQty))||0,c=Number(unitCost);
+  if(!(c>=0))return oldCost==null?0:oldCost;
+  if(!(q1>0))return round4(c);                       // لا كمية واردة: التكلفة المُدخلة تصحيح صريح
+  if(oldCost==null||!(q0>0))return round4(c);        // لا مخزون سابق أو تكلفة سابقة مجهولة
+  return round4((q0*oldCost+q1*c)/(q0+q1));
+}
+/* COST-END */
 /* UNITS-BEGIN  (دوال نقية تُختبر في tests/units.test.cjs) الكمية تُخزَّن دائمًا بالوحدة الأساسية (عدد صحيح) */
 const MAX_UNITS=3;
 const baseName=p=>(p&&p.unit)||'حبة';
@@ -802,23 +812,26 @@ async function editUnits(p){
   const res=cleanUnits([0,1].map(i=>({name:v['n'+i],f:v['f'+i],code:v['c'+i]})),v.base.trim().slice(0,20),taken);
   if(!res.ok){toast(res.err);return}
   await editProduct(p,{unit:v.base.trim().slice(0,20),units:res.units},{field:'units',from:JSON.stringify(us),to:JSON.stringify(res.units),unit:v.base.trim().slice(0,20)});
-  toast('حُفظت الوحدات ✓');
+  toast('حُفظت الوحدات ✓');unfocusRefresh();
 }
 async function restockUnits(p){
   const us=unitsOf(p),opts=[['1',baseName(p)],...us.map((u,i)=>[String(i+2),u.name+' ('+u.f+' '+baseName(p)+')'])];
   const v=await askForm({title:'توريد بوحدة: '+p.name,msg:'المتوفر الآن: '+breakdown(stockOf(p),p),icon:'📦',ok:'توريد',fields:[
-    {key:'n',label:'العدد',type:'number',min:1,max:1000000,int:true,err:'أدخل عددًا صحيحًا أكبر من صفر'},{key:'u',label:'الوحدة',options:opts,value:'1'}]});
+    {key:'n',label:'العدد',type:'number',min:1,max:1000000,int:true,err:'أدخل عددًا صحيحًا أكبر من صفر'},{key:'u',label:'الوحدة',options:opts,value:'1'},
+    {key:'c',label:'تكلفة الوحدة الواردة (اختياري، لتحديث متوسط التكلفة)',type:'number',min:0,max:999999,optional:true,err:'تكلفة غير صالحة'}]});
   if(!v)return;
   const un=v.u==='1'?{name:baseName(p),f:1}:us[+v.u-2],add=toBase(v.n,un.f);
   if(!(add>0)||add>1e9){toast('الكمية غير صالحة');return}
   await fs.runTransaction(async tx=>{
     const ref=fs.doc(sp('products/'+p.id)),s=await tx.get(ref);if(!s.exists)return;
-    const from=s.data().qty|0,to=from+add,a=newAuditId();
-    tx.set(fs.doc(sp('audit/'+a)),auditDoc('stock-adjust',p.id,{from,to,reason:'restock',unit:un.name,n:v.n,f:un.f}));
+    const from=s.data().qty|0,to=from+add,a=newAuditId(),known=costs[p.id]&&costs[p.id].history.length,old=known?costNow(p.id):null;
+    const nc=v.c==null?null:avgCost(from,old,add,v.c/un.f);
+    tx.set(fs.doc(sp('audit/'+a)),auditDoc('stock-adjust',p.id,{from,to,reason:'restock',unit:un.name,n:v.n,f:un.f,...(nc==null?{}:{avgCost:nc,prevCost:old,unitCost:v.c})}));
+    if(nc!=null&&(!known||old!==nc))tx.set(fs.doc(sp('costHistory/'+a+'_'+p.id)),costEntry(a,p.id,nc));
     tx.set(fs.doc(sp('stockMoves/'+a+'_'+p.id)),moveDoc(p.id,p.name,add,'restock',a));
     tx.update(ref,{qty:to,updatedAt:F.serverTimestamp(),lastAudit:a});
   });
-  toast('تم التوريد: +'+add+' '+baseName(p)+' ✓');
+  toast('تم التوريد: +'+add+' '+baseName(p)+' ✓');unfocusRefresh();
 }
 function drawInv(){
   drawLow();
@@ -854,13 +867,19 @@ $('padd').onclick=async()=>{
   if(code&&findByCode(prods.filter(x=>x.name!==n),code)){toast('الكود مستخدم لصنف ثاني');return}
   try{
     const ex=prods.find(x=>x.name===n),a=newAuditId(),b=fs.batch();
-    if(ex){   // صنف موجود: توريد (زيادة الكمية) وتحديث السعر والتكلفة بتدقيق واحد
-      b.set(fs.doc(sp('audit/'+a)),auditDoc('stock-adjust',ex.id,{restock:q,price:p,cost:c}));
-      if(q>0)b.set(fs.doc(sp('stockMoves/'+a+'_'+ex.id)),moveDoc(ex.id,ex.name,q,'restock',a));
-      b.update(fs.doc(sp('products/'+ex.id)),{price:p,qty:F.increment(q),...(code?{code}:{}),updatedAt:F.serverTimestamp(),lastAudit:a});
-      if(!(costs[ex.id]&&costs[ex.id].history.length)||costNow(ex.id)!==c)b.set(fs.doc(sp('costHistory/'+a+'_'+ex.id)),costEntry(a,ex.id,c));
-      await b.commit();toast('الصنف موجود: زاد العدد وتحدّثت الأسعار');
-    }else{
+    if(ex){   // صنف موجود: توريد بمتوسط تكلفة مرجّح (التكلفة المُدخلة = تكلفة القطعة الواردة)
+      let info=null;
+      await fs.runTransaction(async tx=>{
+        const ref=fs.doc(sp('products/'+ex.id)),s=await tx.get(ref);if(!s.exists)throw new Error('الصنف لم يعد موجودًا');
+        const from=s.data().qty|0,known=costs[ex.id]&&costs[ex.id].history.length,old=known?costNow(ex.id):null,nc=avgCost(from,old,q,c),a2=newAuditId();
+        info={old,nc,from};
+        tx.set(fs.doc(sp('audit/'+a2)),auditDoc('stock-adjust',ex.id,{restock:q,price:p,cost:c,avgCost:nc,prevCost:old,qtyBefore:from,reason:'restock'}));
+        if(q>0)tx.set(fs.doc(sp('stockMoves/'+a2+'_'+ex.id)),moveDoc(ex.id,ex.name,q,'restock',a2));
+        tx.update(ref,{price:p,qty:from+q,...(code?{code}:{}),updatedAt:F.serverTimestamp(),lastAudit:a2});
+        if(!known||old!==nc)tx.set(fs.doc(sp('costHistory/'+a2+'_'+ex.id)),costEntry(a2,ex.id,nc));
+      });
+      toast(q>0?'توريد: متوسط التكلفة الجديد '+fmt(info.nc)+(info.old==null?'':' (كان '+fmt(info.old)+')'):'تحدّثت الأسعار والتكلفة');
+        }else{
       const ref=fs.collection(sp('products')).doc();
       b.set(fs.doc(sp('audit/'+a)),auditDoc('product-create',ref.id,{name:n,price:p,cost:c,qty:q}));
       b.set(ref,{name:n,code,price:p,qty:q,active:true,updatedAt:F.serverTimestamp(),lastAudit:a});
@@ -868,7 +887,7 @@ $('padd').onclick=async()=>{
       if(q>0)b.set(fs.doc(sp('stockMoves/'+a+'_'+ref.id)),moveDoc(ref.id,n,q,'initial',a));
       await b.commit();
     }
-    ['pn','pcode','pc','pp','pq'].forEach(i=>$(i).value='');
+    ['pn','pcode','pc','pp','pq'].forEach(i=>$(i).value='');unfocusRefresh();
   }catch(e){fail(e)}
 };
 
@@ -1867,6 +1886,8 @@ function tab(id){
   if(id==='bak'){$('bmsg').textContent='';$('rmsg').textContent=''}
   refresh();
 }
+/* بعد تعديل من زر داخل المخزون يبقى التركيز على الزر فيُتخطّى إعادة الرسم؛ نُزيل التركيز ثم نرسم ليظهر الرقم الجديد */
+function unfocusRefresh(){try{const a=document.activeElement;if(a&&a.blur&&a.closest&&a.closest('#inv')&&!/^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName))a.blur()}catch(e){}refresh()}
 function refresh(){
   if(!uid)return;
   if(role==='root')return;

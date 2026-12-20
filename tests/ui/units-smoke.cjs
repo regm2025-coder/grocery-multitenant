@@ -87,6 +87,22 @@ function seed() {
   await rowBtn(p, 'مياه', 'توريد بوحدة'); await dlg(p, [2.5, '2']); d = await docs(p); ok(d['shops/shopa/products/pw'].qty === 41, 'fractional count refused');
   ok((await p.evaluate(() => [...document.querySelectorAll('#ib tr')].find(x => x.children[0].textContent === 'مياه').textContent)).includes('3 كرتون و5 حبة'), 'inventory shows 41 pieces as "3 كرتون و5 حبة"');
   ok(await p.evaluate(() => { const r = [...document.querySelectorAll('#ib tr')].find(x => x.children[0].textContent === 'أرز'); return r.querySelectorAll('input')[3].value === '50' && ![...r.querySelectorAll('button')].some(b => b.textContent === 'توريد بوحدة') && !r.textContent.includes('كرتون'); }), 'a product without units is unchanged (qty 50, no unit restock button)');
+  // ---- weighted-average cost ----
+  const cH = (d, pid) => byPrefix(d, 'shops/shopa/costHistory/').map(x => x[1]).filter(x => x.pid === pid).sort((a, b) => (a.t.ms || 0) - (b.t.ms || 0));
+  const icost = n => p.evaluate(n => { const r = [...document.querySelectorAll('#ib tr')].find(x => x.children[0].textContent === n); return r.querySelectorAll('input')[1].value; }, n);
+  await p.fill('#pn', 'مياه'); await p.fill('#pc', '3'); await p.fill('#pp', '2'); await p.fill('#pq', '41'); await p.click('#padd'); await p.waitForTimeout(700); d = await docs(p);
+  let hist = cH(d, 'pw'), last = hist[hist.length - 1];
+  const aa = byPrefix(d, 'shops/shopa/audit/').map(x => x[1]).find(x => x.kind === 'stock-adjust' && x.target === 'pw' && x.detail.avgCost === 2);
+  ok(d['shops/shopa/products/pw'].qty === 82 && last.cost === 2 && hist.length === 2, 'restock 41 pieces @3 on 41 pieces @1 -> average cost 2 (new cost entry, qty 82)');
+  ok(!!aa && aa.detail.prevCost === 1 && aa.detail.qtyBefore === 41 && aa.detail.cost === 3, 'audit records previous cost, quantity before and incoming cost');
+  ok((await icost('مياه')) === '2' && /متوسط التكلفة الجديد 2/.test(await toast(p)), 'inventory shows cost 2 and the toast reports the new average');
+  await rowBtn(p, 'مياه', 'توريد بوحدة'); await dlg(p, [2, '2', 36]); d = await docs(p);
+  hist = cH(d, 'pw'); last = hist[hist.length - 1];
+  ok(d['shops/shopa/products/pw'].qty === 106 && last.cost === 2.2264 && hist.length === 3, 'restock 2 cartons @36 (=3/piece) -> average (82x2+24x3)/106 = 2.2264, qty 106');
+  await rowBtn(p, 'مياه', 'توريد بوحدة'); await dlg(p, [1, '2', '']); d = await docs(p);
+  ok(d['shops/shopa/products/pw'].qty === 118 && cH(d, 'pw').length === 3, 'restock without a cost keeps the average (no new cost entry)');
+  await p.fill('#pn', 'مياه'); await p.fill('#pc', '5'); await p.fill('#pp', '2'); await p.fill('#pq', '0'); await p.click('#padd'); await p.waitForTimeout(700); d = await docs(p);
+  hist = cH(d, 'pw'); ok(d['shops/shopa/products/pw'].qty === 118 && hist[hist.length - 1].cost === 5, 'quantity 0 = explicit cost correction (cost 5, stock untouched)');
   // ---- cashier ----
   const p2 = await open(); await login(p2, 'cas1', 'caspass12');
   ok(!(await p2.$$eval('#tabsbar button', b => b.map(x => x.textContent))).includes('المخزون'), 'cashier has no inventory tab (cannot configure units)');

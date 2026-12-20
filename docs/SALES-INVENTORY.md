@@ -84,3 +84,7 @@ Not done (needs a decision, see the report): multi-unit products, avg-cost, card
 - Manager: «الوحدات» (set units, audited as product-edit/field units), «توريد بوحدة» (restock in packs: audit + stock move in pieces).
 - Rules: `validUnits` in `validProduct` (manager create/edit only, so the sale path pays no extra rule cost). Emulator section K; pure helpers tested in `tests/units.test.cjs`.
 - Backup export carries units; restore keeps valid units.
+
+## M3: weighted-average cost
+
+Every restock of an existing product (add-product form, or «توريد بوحدة» with an optional unit cost) computes `avg = (oldQty*oldCost + inQty*inCost) / (oldQty+inQty)` (4 decimals; no previous stock or unknown cost -> incoming cost; quantity 0 = explicit cost correction) and appends a normal, immutable `costHistory` entry. Profit reports already use the cost in force at the sale time, so they now follow the moving average with **no rules change**. The audit entry stores `prevCost`, `qtyBefore`, `cost` (incoming) and `avgCost`. Stock corrections, returns and stocktake never change the average. Sales made before this change keep the cost that was in force then.
