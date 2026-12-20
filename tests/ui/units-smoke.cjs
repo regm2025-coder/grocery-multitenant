@@ -37,6 +37,7 @@ function seed() {
     if (await p.$('.dlg-bg .dlg-e:not(:empty)')) { await p.click('.dlg-bg .dlg-no'); await p.waitForTimeout(400); }   // invalid input keeps the dialog open: cancel it
   };
   const rowBtn = (p, name, label) => p.evaluate(([n, l]) => { const r = [...document.querySelectorAll('#ib tr')].find(x => x.children[0].textContent === n); [...r.querySelectorAll('button')].find(b => b.textContent === l).click(); }, [name, label]);
+  const shot = async (p, n) => { if (process.env.SHOT_DIR) await p.screenshot({ path: path.join(process.env.SHOT_DIR, n + '.png'), fullPage: true }); };
   const toast = p => p.textContent('#toast');
   const byPrefix = (d, pre) => Object.entries(d).filter(([k]) => k.startsWith(pre));
 
@@ -49,6 +50,14 @@ function seed() {
   await rowBtn(p, 'مياه', 'الوحدات'); await dlg(p, ['حبة', 'كرتون', '12', '556', 'كرتون', '6', '']);
   d = await docs(p); ok(!d['shops/shopa/products/pw'].units && /مكرر/.test(await toast(p)), 'duplicate unit name refused');
   // ---- valid setup ----
+  await p.setViewportSize({ width: 360, height: 560 });   // short phone: a 7-field dialog must stay usable
+  await rowBtn(p, 'مياه', 'الوحدات'); await p.waitForSelector('.dlg-bg.show'); await p.waitForTimeout(300); await shot(p, 'units-dialog');
+  const g = await p.evaluate(() => { const d = document.querySelector('.dlg').getBoundingClientRect(), a = document.querySelector('.dlg-a').getBoundingClientRect(), b = document.querySelector('.dlg-b'); return { top: d.top, bottom: d.bottom, abot: a.bottom, vh: innerHeight, scroll: b.scrollHeight > b.clientHeight }; });
+  ok(g.top >= 0 && g.bottom <= g.vh && g.abot <= g.vh && g.scroll, 'tall dialog fits a 360x560 phone: buttons visible, body scrolls (' + JSON.stringify(g) + ')');
+  await p.setViewportSize({ width: 400, height: 800 });
+  await p.click('.dlg-bg .dlg-no'); await p.waitForTimeout(300);
+  await p.waitForSelector('.dlg-bg.show', { state: 'detached' }).catch(() => {}); await p.waitForTimeout(200);
+  await rowBtn(p, 'مياه', 'الوحدات'); await p.waitForSelector('.dlg-bg.show'); await p.click('.dlg-bg .dlg-no'); await p.waitForTimeout(300);
   await rowBtn(p, 'مياه', 'الوحدات'); await dlg(p, ['حبة', 'كرتون', '12', '556', '', '', '']);
   d = await docs(p); const pw = d['shops/shopa/products/pw'];
   const au = byPrefix(d, 'shops/shopa/audit/').map(x => x[1]).find(x => x.kind === 'product-edit' && x.target === 'pw' && x.detail.field === 'units');
@@ -61,7 +70,7 @@ function seed() {
   await p.evaluate(() => [...document.querySelectorAll('.prod')].find(x => x.textContent.includes('مياه')).click()); await p.waitForTimeout(150);
   await p.evaluate(() => [...document.querySelectorAll('#cart button')].find(b => b.textContent.startsWith('+ كرتون')).click()); await p.waitForTimeout(150);
   ok((await p.textContent('#cart')).includes('1 كرتون و1 حبة') && (await p.textContent('#sum')) === '26', 'cart: 1 piece + 1 carton = 13 pieces = "1 كرتون و1 حبة", total 26 (13 x 2)');
-  await p.evaluate(() => handleCode('556')); await p.waitForTimeout(150);
+  await p.evaluate(() => handleCode('556')); await p.waitForTimeout(150); await shot(p, 'units-cart');
   ok((await p.textContent('#cart')).includes('2 كرتون و1 حبة') && (await p.textContent('#sum')) === '50', 'scanning the carton barcode adds 12 pieces (25 pieces, 50)');
   await p.evaluate(() => handleCode('556')); await p.waitForTimeout(150);
   ok((await p.textContent('#sum')) === '50' && /المخزون ما يكفي/.test(await toast(p)), 'a 3rd carton (37 > 30 pieces) is refused; cart unchanged');
@@ -70,7 +79,7 @@ function seed() {
   ok(sale && sale.items[0].q === 25 && sale.items[0].p === 2 && sale.total === 50 && d['shops/shopa/products/pw'].qty === 5, 'sale recorded in base pieces (25 x 2 = 50); stock 30 -> 5');
   ok(Object.values(d).filter(x => x && x.pid === 'pw' && x.reason === 'sale').every(x => x.delta === -25), 'stock movement is -25 pieces');
   // ---- restock by unit ----
-  await goTab(p, 'المخزون'); await rowBtn(p, 'مياه', 'توريد بوحدة'); await dlg(p, [3, '2']); d = await docs(p);
+  await goTab(p, 'المخزون'); await shot(p, 'units-inventory'); await rowBtn(p, 'مياه', 'توريد بوحدة'); await dlg(p, [3, '2']); d = await docs(p);
   const mv = byPrefix(d, 'shops/shopa/stockMoves/').map(x => x[1]).find(x => x.pid === 'pw' && x.reason === 'restock');
   const ra = byPrefix(d, 'shops/shopa/audit/').map(x => x[1]).find(x => x.kind === 'stock-adjust' && x.target === 'pw');
   ok(d['shops/shopa/products/pw'].qty === 41 && mv && mv.delta === 36 && ra && ra.detail.from === 5 && ra.detail.to === 41 && ra.detail.f === 12 && ra.detail.n === 3, 'restock 3 cartons = +36 pieces (5 -> 41) with movement and audit');

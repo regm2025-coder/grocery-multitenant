@@ -24,7 +24,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/feature/sales-inventory'
     runs-on: ubuntu-latest
     permissions: { contents: read, pages: write, id-token: write }
-    environment: { name: github-pages, url: "${{ steps.d.outputs.page_url }}" }
+    environment: { name: github-pages, url: "${{ steps.d2.outputs.page_url || steps.d.outputs.page_url }}" }
     steps:
       - uses: actions/checkout@v4
       - name: Check Pages is enabled (clear message instead of a cryptic 403)
@@ -41,7 +41,17 @@ jobs:
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with: { path: site }
+      # GitHub's Pages backend sometimes answers "Deployment failed, try again later" (seen on 53836dd and 94e65c2,
+      # while 4cb7e87 deployed fine from the very same workflow). Retry once in the same run: a manual re-run cannot
+      # work because it would upload a second "github-pages" artifact.
       - id: d
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+      - name: Wait, then retry the Pages deployment once
+        if: steps.d.outcome == 'failure'
+        run: sleep 45
+      - id: d2
+        if: steps.d.outcome == 'failure'
         uses: actions/deploy-pages@v4
 
   # Publishes ONLY firestore.rules to the Firebase project, after ALL tests passed, only for this branch.
