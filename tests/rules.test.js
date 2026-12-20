@@ -1548,3 +1548,86 @@ test('UNITS: selling a whole carton is an ordinary sale of f base pieces at the 
   await assertFails(saleBatch(cas1(), 'sUnit3', 'casA1', 'CAS1', [{ pid: 'pu', p: 2, q: 19 }]).commit());          // cannot sell more than the stock in pieces
   eq((await sdoc('shops/shopa/products/pu')).qty, 18, 'refused sales change nothing');
 });
+
+// ============================ L. payment methods (card / transfer), invoice discount, new permissions ============================
+const sale1 = (db, id, uid, by, over = {}, qty = 1, p = 10, extra = {}) => saleBatch(db, id, uid, by, [{ ...P1, p, q: qty }], { ...over, ...extra });
+const cardOver = (ref = 'TX-991', pay = 'card') => ({ sale: { pay, payRef: ref }, noShiftUpdate: true });
+test('CARD / TRANSFER: needs the separate "noncash" permission, a reference number, and never touches the drawer counter', async () => {
+  await assertFails(sale1(cas1(), 'cd1', 'casA1', 'CAS1', cardOver()).commit());                        // default cashier: cash only
+  await casWith({ noncash: true });
+  await assertSucceeds(sale1(cas1(), 'cd1', 'casA1', 'CAS1', cardOver()).commit());
+  await assertSucceeds(sale1(cas1(), 'cd2', 'casA1', 'CAS1', cardOver('BANK-7', 'transfer'), 1, 10).commit());
+  eq((await sdoc('shops/shopa/shifts/sh_casA1')).cashSales, 0, 'card/transfer sales add nothing to expected cash');
+  eq(await qtyOf('p1'), 3, 'stock decreased for both');
+  await assertFails(sale1(cas1(), 'cd3', 'casA1', 'CAS1', { sale: { pay: 'card' }, noShiftUpdate: true }).commit());                     // no reference
+  await assertFails(sale1(cas1(), 'cd4', 'casA1', 'CAS1', { sale: { pay: 'card', payRef: '' }, noShiftUpdate: true }).commit());          // empty reference
+  await assertFails(sale1(cas1(), 'cd5', 'casA1', 'CAS1', { sale: { pay: 'card', payRef: 'x'.repeat(41) }, noShiftUpdate: true }).commit());
+  await assertFails(sale1(cas1(), 'cd6', 'casA1', 'CAS1', { sale: { pay: 'cash', payRef: 'TX' } }).commit());                             // a reference only on card/transfer
+  await assertFails(sale1(cas1(), 'cd7', 'casA1', 'CAS1', { sale: { pay: 'card', payRef: 'TX', cid: 'k1' }, noShiftUpdate: true }).commit()); // no customer on card
+  await assertFails(sale1(cas1(), 'cd8', 'casA1', 'CAS1', { sale: { pay: 'crypto', payRef: 'TX' }, noShiftUpdate: true }).commit());        // unknown method
+  await assertFails(sale1(cas1(), 'cd9', 'casA1', 'CAS1', { sale: { pay: 'card', payRef: 'TX', shiftId: 'sh_casA2' }, noShiftUpdate: true }).commit()); // someone else's shift
+  await assertFails(sale1(cas2(), 'cd10', 'casA2', 'CAS2', cardOver()).commit());                       // casA2 has no noncash
+  await assertFails(sale1(casOff(), 'cd11', 'casOff', 'OFF', cardOver()).commit());
+  await casWith({ noncash: false });
+  await assertFails(sale1(cas1(), 'cd12', 'casA1', 'CAS1', cardOver()).commit());                       // revoked
+  await assertSucceeds(sale1(mgrA(), 'cd13', 'mgrA', 'MGRA', { sale: { pay: 'transfer', payRef: 'M-1' } }).commit());                      // manager always
+  await assertFails(sale1(mgrB(), 'cd14', 'mgrA', 'MGRA', { sale: { pay: 'card', payRef: 'M-1' } }).commit());                             // other shop
+});
+test('DISCOUNT: needs the "discount" permission; the total is verified after the discount; the discount can never reach the subtotal', async () => {
+  const d = (id, disc, total, over = {}) => sale1(cas1(), id, 'casA1', 'CAS1', { total, sale: { disc }, ...over }, 2, 10);   // 2 x 10 = 20
+  await assertFails(d('ds1', 2, 18).commit());                                                          // no permission
+  await casWith({ discount: true });
+  await assertSucceeds(d('ds1', 2, 18).commit());
+  eq((await sdoc('shops/shopa/shifts/sh_casA1')).cashSales, 18, 'drawer counter follows the discounted total');
+  eq((await sdoc('shops/shopa/sales/ds1')).disc, 2, 'discount stored on the sale');
+  await assertFails(d('ds2', 2, 20).commit());                                                          // discount not applied to the total
+  await assertFails(d('ds3', 2, 17).commit());                                                          // over-discounted total
+  await assertFails(d('ds4', 20, 0).commit());                                                          // 100% off
+  await assertFails(d('ds5', 25, -5).commit());                                                         // beyond the subtotal
+  await assertFails(d('ds6', 0, 20).commit());                                                          // zero discount must be omitted
+  await assertFails(d('ds7', -2, 22).commit());                                                         // negative "discount" = surcharge
+  await assertFails(d('ds8', '2', 18).commit());
+  await assertFails(sale1(cas1(), 'ds9', 'casA1', 'CAS1', { total: 18 }, 2, 10).commit());              // lower total without a recorded discount
+  eq(await qtyOf('p1'), 3, 'only the valid discounted sale changed stock');
+  await casWith({ discount: false });
+  await assertFails(d('ds10', 2, 18).commit());                                                         // revoked
+  await assertSucceeds(sale1(mgrA(), 'ds11', 'mgrA', 'MGRA', { total: 19, sale: { disc: 1 } }, 2, 10).commit());   // manager always
+});
+test('DISCOUNT on a credit sale: the debt is the discounted total; mismatching ledger or balance is refused', async () => {
+  await casWith({ credit: true, discount: true });
+  const c = (id, ledgerAmt, balDelta) => sale1(cas1(), id, 'casA1', 'CAS1', { credit: 'k0', total: 18, sale: { disc: 2 }, ledgerAmt, balDelta }, 2, 10);
+  await assertFails(c('dc1', 20, 20).commit());                                                         // debt of the undiscounted amount
+  await assertFails(c('dc2', 18, 20).commit());
+  await assertSucceeds(c('dc3', 18, 18).commit());
+  eq(await balOf('k0'), 18);
+  await assertFails(sale1(cas1(), 'dc4', 'casA1', 'CAS1', { credit: 'k0', total: 18, sale: { disc: 2, payRef: 'x' } }, 2, 10).commit());   // credit sale carries no payRef
+});
+test('DISCOUNT worst case: six lines + card + discount + reference stays inside the rules evaluation budget', async () => {
+  await env.withSecurityRulesDisabled(async (c) => { for (let i = 1; i <= 6; i++) await setDoc(D(c.firestore(), `shops/shopa/products/w${i}`), { name: 'w' + i, code: 'w' + i, price: 5, qty: 10, active: true }); });
+  await casWith({ noncash: true, discount: true });
+  const lines = [1, 2, 3, 4, 5, 6].map(i => ({ pid: 'w' + i, n: 'w' + i, p: 5, q: 2 }));      // 60
+  await assertSucceeds(saleBatch(cas1(), 'wc1', 'casA1', 'CAS1', lines, { total: 55, sale: { pay: 'card', payRef: 'REF-1', disc: 5 }, noShiftUpdate: true }).commit());
+  await casWith({ credit: true });
+  await assertSucceeds(saleBatch(cas1(), 'wc2', 'casA1', 'CAS1', lines, { credit: 'k0', total: 55, sale: { disc: 5 } }).commit());
+  eq(await balOf('k0'), 55);
+});
+test('RETURN of a discounted sale refunds pro rata (what the customer really paid); the old exact rule still holds without a discount', async () => {
+  await env.withSecurityRulesDisabled(async (c) => setDoc(D(c.firestore(), 'shops/shopa/sales/sD'), { t: Timestamp.fromMillis(1), uid: 'casA1', by: 'CAS1', items: [{ pid: 'p1', n: 'رز', p: 10, q: 2 }], n: 1, total: 18, disc: 2, pay: 'cash', shiftId: 'sh_casA1' }));
+  await assertFails(returnBatch(mgrA(), 'rd1', { saleId: 'sD', q: 1, amount: 10 }).commit());                         // full line price: more than was paid
+  await assertFails(returnBatch(mgrA(), 'rd2', { saleId: 'sD', q: 1, amount: 8 }).commit());                          // less is also a forged amount
+  await assertSucceeds(returnBatch(mgrA(), 'rd3', { saleId: 'sD', q: 1, amount: 9 }).commit());                       // 10 x 18/20
+  await assertSucceeds(returnBatch(mgrA(), 'rd4', { saleId: 'sD', q: 1, prev: 1, amount: 9 }).commit());
+  await assertFails(returnBatch(mgrA(), 'rd5', { saleId: 'sD', q: 1, prev: 2, amount: 9 }).commit());                 // quantity cap still applies
+  await assertSucceeds(returnBatch(mgrA(), 'rd6', {}).commit());                                                      // undiscounted sale s0: unchanged behaviour
+  await assertFails(returnBatch(mgrA(), 'rd7', { saleId: 'sP', pid: 'p2', price: 4, q: 1, amount: 3 }).commit());
+});
+test('PERMS: "discount" and "noncash" can be switched on/off by the manager with an audit entry, even when the key is missing on old permission docs', async () => {
+  await assertSucceeds(permBatch(mgrA(), 'casA1', 'discount', false, true).commit());
+  eq((await permsOf('casA1')).discount, true);
+  await assertSucceeds(permBatch(mgrA(), 'casA1', 'noncash', false, true).commit());
+  await assertFails(permBatch(mgrA(), 'casA1', 'discount', false, true, { aid: 'pc2' }).commit());                    // from must be the real current value
+  await assertSucceeds(permBatch(mgrA(), 'casA1', 'discount', true, false, { aid: 'pc3' }).commit());
+  await assertFails(permBatch(mgrA(), 'casA1', 'admin', false, true, { aid: 'pc4' }).commit());                       // unknown permission
+  await assertFails(permBatch(cas1(), 'casA1', 'discount', false, true, { aid: 'pc5' }).commit());                    // a cashier cannot grant themselves
+  await assertFails(permBatch(mgrB(), 'casA1', 'noncash', true, false, { aid: 'pc6' }).commit());                     // other shop
+});

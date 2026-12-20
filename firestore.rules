@@ -58,7 +58,7 @@ service cloud.firestore {
     // ---- per-cashier permissions: shops/{s}/perms/{uid} (8 booleans). Managers have every permission.
     // A missing perms doc => get() errors => denied (least privilege).
     function permNames() {
-      return ['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount'];
+      return ['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount','discount','noncash'];
     }
     function can(s, k) {
       return isManager(s) || get(permPath(s, request.auth.uid)).data[k] == true;
@@ -228,10 +228,11 @@ service cloud.firestore {
     // records cashier, permission, old and new value (checked against the real before/after values).
     function permsDefault() {
       let d = request.resource.data;
-      return onlyKeys(['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount','lastAudit'])
+      return onlyKeys(['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount','discount','noncash','lastAudit'])
         && hasKeys(['cash','credit','customersEdit','customersView','payments','profits','reports','closeAccount'])
         && d.cash == true && d.credit == false && d.customersEdit == false && d.customersView == false
-        && d.payments == false && d.profits == false && d.reports == false && d.closeAccount == false;
+        && d.payments == false && d.profits == false && d.reports == false && d.closeAccount == false
+        && (!('discount' in d) || d.discount == false) && (!('noncash' in d) || d.noncash == false);
     }
     function validPermChange(s, p) {
       let d = request.resource.data;
@@ -244,8 +245,8 @@ service cloud.firestore {
         && au.kind == 'perm-change' && au.target == p && au.uid == request.auth.uid
         && k in permNames()
         && d.diff(b).affectedKeys().hasOnly([k, 'lastAudit'])
-        && d[k] is bool && d[k] != b[k]
-        && au.detail.from == b[k] && au.detail.to == d[k]
+        && d[k] is bool && d[k] != b.get(k, false)
+        && au.detail.from == b.get(k, false) && au.detail.to == d[k]
         && get(memberPath(s, p)).data.role == 'cashier';
     }
 
@@ -410,10 +411,14 @@ service cloud.firestore {
       let d = request.resource.data;
       let it = d.items;
       let member = get(memberPath(s, request.auth.uid)).data;
-      return onlyKeys(['t','uid','by','items','n','total','pay','cid','shiftId'])
+      return onlyKeys(['t','uid','by','items','n','total','pay','cid','shiftId','disc','payRef'])
         && hasKeys(['t','uid','by','items','n','total','pay'])
-        && ((d.pay == 'cash' && !('cid' in d) && can(s, 'cash'))
-            || (d.pay == 'credit' && safeId(d.cid) && can(s, 'credit') && existsAfter(ledgerPath(s, 'c_' + sid))))
+        && ((d.pay == 'cash' && !('cid' in d) && !('payRef' in d) && can(s, 'cash'))
+            // card / bank transfer: no drawer cash, needs the separate 'noncash' permission and a reference number
+            || (d.pay in ['card','transfer'] && !('cid' in d) && validText(d.get('payRef', ''), 40) && can(s, 'noncash'))
+            || (d.pay == 'credit' && !('payRef' in d) && safeId(d.cid) && can(s, 'credit') && existsAfter(ledgerPath(s, 'c_' + sid))))
+        // invoice discount: needs the 'discount' permission; total is verified AFTER the discount and stays > 0
+        && (!('disc' in d) || (d.disc is number && d.disc > 0 && d.total > 0 && can(s, 'discount')))
         && (member.role == 'manager' || member.activeShiftId == d.shiftId)
         && (member.role == 'manager' || d.pay != 'cash' || getAfter(shiftPath(s, d.shiftId)).data.lastSale == sid)
         && d.t == request.time
@@ -424,7 +429,7 @@ service cloud.firestore {
         && (it.size() <= 2 || slotOk(s, sid, it, 2)) && (it.size() <= 3 || slotOk(s, sid, it, 3))
         && (it.size() <= 4 || slotOk(s, sid, it, 4)) && (it.size() <= 5 || slotOk(s, sid, it, 5))
         && d.total is number
-        && math.abs(d.total - (slotAmt(it,0) + slotAmt(it,1) + slotAmt(it,2) + slotAmt(it,3) + slotAmt(it,4) + slotAmt(it,5))) < 0.005;
+        && math.abs(d.total - (slotAmt(it,0) + slotAmt(it,1) + slotAmt(it,2) + slotAmt(it,3) + slotAmt(it,4) + slotAmt(it,5) - d.get('disc', 0))) < 0.005;
     }
 
     // A cashier may change ONLY qty (downwards), lastSale and lastLine, and only inside the same batch that
@@ -534,7 +539,11 @@ service cloud.firestore {
         && d.q is int && d.q > 0 && validText(d.reason, 200)
         && d.t == request.time && d.uid == request.auth.uid && d.by == myName(s)
         && sale.items[d.line].pid == d.pid && d.q <= sale.items[d.line].q
-        && d.amount is number && math.abs(d.amount - d.q * sale.items[d.line].p) < 0.005
+        && d.amount is number
+        // a discounted invoice refunds each line pro rata (what the customer really paid)
+        && (sale.get('disc', 0) == 0
+            ? math.abs(d.amount - d.q * sale.items[d.line].p) < 0.005
+            : math.abs(d.amount - d.q * sale.items[d.line].p * sale.total / (sale.total + sale.disc)) < 0.01)
         && existsAfter(srPath(s, d.saleId + '_' + d.pid))
         && getAfter(srPath(s, d.saleId + '_' + d.pid)).data.lastReturn == r
         && existsAfter(auditPath(s, r))
