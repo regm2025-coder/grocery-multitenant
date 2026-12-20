@@ -407,6 +407,8 @@ service cloud.firestore {
 
     // Sales carry NO cost. total is VERIFIED against the lines; prices are verified by the stock decrement
     // (it must equal the product's current price). Immutable once written.
+    // cheap permission check for the hot sale path (the member doc is already loaded): the 1000-expression budget is tight
+    function canM(member, s, k) { return member.role == 'manager' || get(permPath(s, request.auth.uid)).data.get(k, false) == true; }
     function validSale(s, sid) {
       let d = request.resource.data;
       let it = d.items;
@@ -415,10 +417,10 @@ service cloud.firestore {
         && hasKeys(['t','uid','by','items','n','total','pay'])
         && ((d.pay == 'cash' && !('cid' in d) && !('payRef' in d) && can(s, 'cash'))
             // card / bank transfer: no drawer cash, needs the separate 'noncash' permission and a reference number
-            || (d.pay in ['card','transfer'] && !('cid' in d) && validText(d.get('payRef', ''), 40) && can(s, 'noncash'))
+            || (d.pay in ['card','transfer'] && !('cid' in d) && validText(d.get('payRef', ''), 40) && canM(member, s, 'noncash'))
             || (d.pay == 'credit' && !('payRef' in d) && safeId(d.cid) && can(s, 'credit') && existsAfter(ledgerPath(s, 'c_' + sid))))
         // invoice discount: needs the 'discount' permission; total is verified AFTER the discount and stays > 0
-        && (!('disc' in d) || (d.disc is number && d.disc > 0 && d.total > 0 && can(s, 'discount')))
+        && (!('disc' in d) || (d.disc is number && d.disc > 0 && d.total > 0 && canM(member, s, 'discount')))
         && (member.role == 'manager' || member.activeShiftId == d.shiftId)
         && (member.role == 'manager' || d.pay != 'cash' || getAfter(shiftPath(s, d.shiftId)).data.lastSale == sid)
         && d.t == request.time

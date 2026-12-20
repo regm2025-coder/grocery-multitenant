@@ -1602,13 +1602,26 @@ test('DISCOUNT on a credit sale: the debt is the discounted total; mismatching l
   eq(await balOf('k0'), 18);
   await assertFails(sale1(cas1(), 'dc4', 'casA1', 'CAS1', { credit: 'k0', total: 18, sale: { disc: 2, payRef: 'x' } }, 2, 10).commit());   // credit sale carries no payRef
 });
-test('DISCOUNT worst case: six lines + card + discount + reference stays inside the rules evaluation budget', async () => {
-  await env.withSecurityRulesDisabled(async (c) => { const adb = c.firestore(); for (let i = 1; i <= 6; i++) await setDoc(D(adb, `shops/shopa/products/w${i}`), { name: 'w' + i, code: 'w' + i, price: 5, qty: 10, active: true }); });
-  await casWith({ noncash: true, discount: true });
-  const lines = [1, 2, 3, 4, 5, 6].map(i => ({ pid: 'w' + i, n: 'w' + i, p: 5, q: 2 }));      // 60
-  await assertSucceeds(saleBatch(cas1(), 'wc1', 'casA1', 'CAS1', lines, { total: 55, sale: { pay: 'card', payRef: 'REF-1', disc: 5 }, noShiftUpdate: true }).commit());
+const six = async () => { await env.withSecurityRulesDisabled(async (c) => { const adb = c.firestore(); for (let i = 1; i <= 6; i++) await setDoc(D(adb, `shops/shopa/products/w${i}`), { name: 'w' + i, code: 'w' + i, price: 5, qty: 10, active: true }); });
+  return [1, 2, 3, 4, 5, 6].map(i => ({ pid: 'w' + i, n: 'w' + i, p: 5, q: 2 })); };                  // 60
+test('BUDGET baseline: six lines cash (no discount) and six lines credit are accepted', async () => {
+  const lines = await six();
+  await assertSucceeds(saleBatch(cas1(), 'b1', 'casA1', 'CAS1', lines, {}).commit());
   await casWith({ credit: true });
-  await assertSucceeds(saleBatch(cas1(), 'wc2', 'casA1', 'CAS1', lines, { credit: 'k0', total: 55, sale: { disc: 5 } }).commit());
+  await assertSucceeds(saleBatch(cas1(), 'b2', 'casA1', 'CAS1', lines, { credit: 'k0' }).commit());
+});
+test('BUDGET: six lines + cash + discount', async () => {
+  const lines = await six(); await casWith({ discount: true });
+  await assertSucceeds(saleBatch(cas1(), 'b3', 'casA1', 'CAS1', lines, { total: 55, sale: { disc: 5 } }).commit());
+});
+test('BUDGET: six lines + card + reference (+ discount)', async () => {
+  const lines = await six(); await casWith({ noncash: true, discount: true });
+  await assertSucceeds(saleBatch(cas1(), 'b4', 'casA1', 'CAS1', lines, { sale: { pay: 'card', payRef: 'REF-1' }, noShiftUpdate: true }).commit());
+  await assertSucceeds(saleBatch(cas1(), 'b5', 'casA1', 'CAS1', lines, { total: 55, sale: { pay: 'transfer', payRef: 'REF-2', disc: 5 }, noShiftUpdate: true }).commit());
+});
+test('BUDGET: six lines + credit + discount', async () => {
+  const lines = await six(); await casWith({ credit: true, discount: true });
+  await assertSucceeds(saleBatch(cas1(), 'b6', 'casA1', 'CAS1', lines, { credit: 'k0', total: 55, sale: { disc: 5 } }).commit());
   eq(await balOf('k0'), 55);
 });
 test('RETURN of a discounted sale refunds pro rata (what the customer really paid); the old exact rule still holds without a discount', async () => {
